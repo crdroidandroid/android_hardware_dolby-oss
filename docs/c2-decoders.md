@@ -11,7 +11,9 @@ Source: Sony Xperia 1 VII DAX3 3.7 drop, as packaged by Evolution-X `hardware_do
   to the DMS is `DmsHal::create()` (`libdmshal`), which tries the AIDL DMS, then the HIDL DMS
   (`vendor.dolby.hardware.dms@2.0`). Without either, `libdeccfg` uses built-in profile tables (`DecParamArray`).
 - Missing on raphael's vendor partition for the C2 service: `libcodec2_aidl`, `android.hardware.media.c2-V1-ndk`.
-  Everything else (libcodec2*, libcodec2_hidl@1.x, media.c2@1.x HIDL, minijail, dmabufheap) is there.
+  raphael's Codec2 is HIDL-selected, and the service then registers the HIDL store
+  (`android.hardware.media.c2@1.0::IComponentStore/default9`), so link stubs are enough
+  (notes `tools/dolby/c2aidl_stub.c`). A ROM build would add the real libraries instead.
 
 ## Standalone test (`test/c2dec_test.cpp`)
 Loads a decoder library via `CreateCodec2Factory`, queues frames, writes PCM. Build (arm64, platform libc++):
@@ -27,5 +29,11 @@ Results on raphael (2026-12-12):
 - AC-4 (Dolby AC-4 SDK 1.4.0 example, bitstream v2, 25 fps): the decoder takes sync frames (`AC 40 FF FF` +
   24-bit size, like MPEG4Extractor), reports "Decode success" for every frame, but the output is digital zero.
   It's the same with and without a DMS, and the same with the dac4 config buffer sent first. Raw frames without
-  the sync header give no output at all. Not solved. Next: test through the real framework (C2 service
-  registered, MediaCodec), which sets parameters this harness doesn't.
+  the sync header give no output at all.
+
+Through the framework (service registered, NDK MediaCodec + MediaExtractor on mp4), 2026-12-12:
+- AC-3 5.1 / E-AC-3: decoded with signal.
+- AC-4 (Dolby SDK 1.4.0: 2ch 29.97 fps, 6ch 25 fps, IMS): every frame reports success, output is 2048-sample
+  frames of digital zero, and the output timestamp is stuck at -66000. Ruled out: input framing (the core gets the
+  right payload), timestamps, DMS settings, virtualizer endpoint. Only this library's core is obfuscated, with
+  anti-debug (`SONYfunctionN`, hwbp). Suspect a silent protection or binding response. Open.
