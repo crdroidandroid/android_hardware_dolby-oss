@@ -3,6 +3,7 @@
 #define LOG_TAG "DaxOssEffect"
 
 #include <dlfcn.h>
+#include <string>
 #include <errno.h>
 #include <pthread.h>
 #include <string.h>
@@ -43,7 +44,7 @@ void gefEvent(void*, int type, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
     if (type != 1 || !gEngine) return;
     ALOGD("device 0x%08x rate %u mask 0x%x acdb %u app 0x%x data %u", device, sampleRate, channelMask, acdbId,
           appType, data);
-    gEngine->onDeviceConfig(device, sampleRate, acdbId, appType);
+    gEngine->onDeviceConfig(device, sampleRate, acdbId, appType, data);
 }
 
 void initEngine() {
@@ -111,6 +112,43 @@ int fxProcess(effect_handle_t self, audio_buffer_t* in, audio_buffer_t* out) {
     return 0;
 }
 
+// libhwdap setConfig: popcount of the output mask, by representation (index: low 30 bits, positional: the
+// 0x300fffff channel bits, anything else: 0).
+int channelCount(uint32_t m) {
+    uint32_t bits = (m >> 30) == 2 ? (m & 0x3fffffff) : (m >> 30) == 0 ? (m & 0x300fffff) : 0;
+    return __builtin_popcount(bits);
+}
+
+// libhwdap DapEffectContext::getParam types other than 5 (CPDP): the low byte is the type, key >> 16 the port or
+// index. Strings go out as raw bytes, zero padded; the value size is the requested one rounded down to 4.
+int getNamedParam(int32_t key, uint8_t* out, uint32_t size) {
+    int idx = key >> 16;
+    std::string s;
+    switch (key & 0xff) {
+        case 1: {  // tuning device list: names each followed by a space, rest of the buffer spaces
+            s = gEngine->tuningList(idx);
+            if (s.size() > size) return -EINVAL;
+            memset(out, ' ', size);
+            memcpy(out, s.data(), s.size());
+            return 0;
+        }
+        case 2:  // tuning device list length
+        case 7: {  // tuning XML format version
+            if (size != sizeof(int32_t)) return -EINVAL;
+            int32_t v = (key & 0xff) == 2 ? int32_t(gEngine->tuningList(idx).size()) : gEngine->formatVersion();
+            memcpy(out, &v, sizeof(v));
+            return 0;
+        }
+        case 4: s = gEngine->tuningDevice(idx); break;
+        case 6: s = gEngine->profileName(idx); break;
+        case 8: s = gEngine->ieqPresetName(idx); break;
+        default: return -EINVAL;
+    }
+    memset(out, 0, size);
+    memcpy(out, s.data(), std::min<size_t>(s.size(), size));  // libhwdap caps the name to the buffer
+    return 0;
+}
+
 int reply(void* pReplyData, uint32_t* replySize, int status) {
     if (pReplyData && replySize && *replySize >= sizeof(int)) {
         *static_cast<int*>(pReplyData) = status;
@@ -131,8 +169,14 @@ int fxCommand(effect_handle_t self, uint32_t cmd, uint32_t cmdSize, void* pCmdDa
             return reply(pReplyData, replySize, 0);
         case EFFECT_CMD_SET_CONFIG:
             if (!pCmdData || cmdSize < sizeof(effect_config_t)) return -EINVAL;
-            ctx->config = *static_cast<effect_config_t*>(pCmdData);
+        {
+            const auto* cfg = static_cast<effect_config_t*>(pCmdData);
+            bool changed = memcmp(&ctx->config.inputCfg, &cfg->inputCfg, sizeof(cfg->inputCfg)) ||
+                           memcmp(&ctx->config.outputCfg, &cfg->outputCfg, sizeof(cfg->outputCfg));
+            ctx->config = *cfg;
+            if (changed && gEngine) gEngine->setChannelCount(channelCount(cfg->outputCfg.channels));
             return reply(pReplyData, replySize, 0);
+        }
         case EFFECT_CMD_GET_CONFIG:
             if (!pReplyData || !replySize || *replySize < sizeof(effect_config_t)) return -EINVAL;
             *static_cast<effect_config_t*>(pReplyData) = ctx->config;
@@ -153,6 +197,14 @@ int fxCommand(effect_handle_t self, uint32_t cmd, uint32_t cmdSize, void* pCmdDa
                 return -EINVAL;
             if (!gEngine) return reply(pReplyData, replySize, -ENODEV);
             int32_t param = *reinterpret_cast<int32_t*>(p->data);
+            if (param == 4) {  // select tuning device: {int32 port, name bytes}
+                if (p->vsize < sizeof(int32_t)) return reply(pReplyData, replySize, -EINVAL);
+                int32_t port;
+                memcpy(&port, p->data + sizeof(int32_t), sizeof(port));
+                const char* name = reinterpret_cast<const char*>(p->data + 2 * sizeof(int32_t));
+                std::string id(name, strnlen(name, p->vsize - sizeof(int32_t)));
+                return reply(pReplyData, replySize, gEngine->setTuningDevice(port, id));
+            }
             if (param != dax::DapEngine::kCpdp) return reply(pReplyData, replySize, -EINVAL);
             auto* v = reinterpret_cast<int32_t*>(p->data + sizeof(int32_t));
             return reply(pReplyData, replySize, gEngine->setCpdp(v, p->vsize / sizeof(int32_t)));
@@ -164,6 +216,20 @@ int fxCommand(effect_handle_t self, uint32_t cmd, uint32_t cmdSize, void* pCmdDa
                 p->psize != sizeof(int32_t) || *replySize < sizeof(effect_param_t) + sizeof(int32_t))
                 return -EINVAL;
             memcpy(r, p, sizeof(effect_param_t) + sizeof(int32_t));
+            int32_t key = *reinterpret_cast<int32_t*>(p->data);
+            if ((key & 0xff) != dax::DapEngine::kCpdp) {
+                uint32_t want = p->vsize & ~3u;
+                if (!gEngine) {
+                    r->status = -ENODEV;
+                } else if (*replySize < sizeof(effect_param_t) + sizeof(int32_t) + want) {
+                    r->status = -EINVAL;
+                } else {
+                    r->status = getNamedParam(key, reinterpret_cast<uint8_t*>(r->data + sizeof(int32_t)), want);
+                }
+                r->vsize = r->status ? 0 : want;
+                *replySize = sizeof(effect_param_t) + sizeof(int32_t) + r->vsize;
+                return 0;
+            }
             size_t room = (*replySize - sizeof(effect_param_t) - sizeof(int32_t)) / sizeof(int32_t);
             size_t n = 0;
             r->status = gEngine ? gEngine->getCpdp(*reinterpret_cast<int32_t*>(p->data),

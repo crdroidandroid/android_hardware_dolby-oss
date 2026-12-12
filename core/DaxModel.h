@@ -66,11 +66,23 @@ class DaxModel {
     const Tuning* tuningByName(const std::string& name) const;
     const Tuning* tuningForPort(const std::string& port) const;  // first tuning with a device on this port
 
+    // Tuning devices (device_id ids) per endpoint port, in XML order; DMS Port enum order is kPorts.
+    static constexpr const char* kPorts[] = {"internal_speaker", "hdmi", "miracast", "headphone",
+                                             "bluetooth",        "usb",  "other"};
+    static constexpr int kNumPorts = 7;
+    std::vector<std::string> tuningDevices(const std::string& port) const;
+    std::string defaultTuningDevice(const std::string& port) const;  // "default_<port>", else the first
+    const Tuning* tuningForDevice(const std::string& port, const std::string& id) const;
+    std::string ieqPresetName(int id) const;
+    int formatVersion() const { return mFormatVersion; }  // <format_version>: major * 1e6 + minor * 1e3 + maint
+
   private:
     struct Preset {
         Values freqs, gains;
     };
     std::map<int, Preset> mIeq, mGeq;
+    std::map<int, std::string> mIeqNames;
+    int mFormatVersion = -1;
     std::map<int, Profile> mProfiles;
     std::vector<Tuning> mTunings;
     std::map<std::string, Values> mLastIebs;  // tuning name -> iebs last applied with ieq-enable on

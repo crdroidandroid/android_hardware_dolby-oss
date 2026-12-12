@@ -136,7 +136,9 @@ bool DaxModel::load(const std::string& xmlPath, std::string* err) {
     if (!root) return false;
     for (auto& c : root->children) {
         const XmlNode& n = *c;
-        if (n.name == "preset") {
+        if (n.name == "format_version") {
+            mFormatVersion = attrInt(n, "major") * 1000000 + attrInt(n, "minor") * 1000 + attrInt(n, "maintenance");
+        } else if (n.name == "preset") {
             const std::string* type = n.attr("type");
             const XmlNode* data = n.child("data");
             if (!type || !data) continue;
@@ -148,6 +150,7 @@ bool DaxModel::load(const std::string& xmlPath, std::string* err) {
                     p.gains.push_back(attrInt(*b, ieq ? "target" : "gain"));
                 }
             (ieq ? mIeq : mGeq)[attrInt(n, "id")] = p;
+            if (ieq && n.attr("name")) mIeqNames[attrInt(n, "id")] = *n.attr("name");
         } else if (n.name == "profile") {
             Profile p;
             p.id = attrInt(n, "id");
@@ -220,6 +223,33 @@ const Tuning* DaxModel::tuningForPort(const std::string& port) const {
         for (auto& p : t.ports)
             if (p == port) return &t;
     return nullptr;
+}
+
+std::vector<std::string> DaxModel::tuningDevices(const std::string& port) const {
+    std::vector<std::string> out;
+    for (auto& t : mTunings)
+        for (size_t i = 0; i < t.ports.size(); i++)
+            if (t.ports[i] == port) out.push_back(t.ids[i]);
+    return out;
+}
+
+std::string DaxModel::defaultTuningDevice(const std::string& port) const {
+    std::vector<std::string> ids = tuningDevices(port);
+    for (auto& id : ids)
+        if (id == "default_" + port) return id;
+    return ids.empty() ? "" : ids[0];
+}
+
+const Tuning* DaxModel::tuningForDevice(const std::string& port, const std::string& id) const {
+    for (auto& t : mTunings)
+        for (size_t i = 0; i < t.ports.size(); i++)
+            if (t.ports[i] == port && t.ids[i] == id) return &t;
+    return nullptr;
+}
+
+std::string DaxModel::ieqPresetName(int id) const {
+    auto it = mIeqNames.find(id);
+    return it == mIeqNames.end() ? "" : it->second;
 }
 
 void DaxModel::resetProfile(int profile) {

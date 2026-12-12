@@ -10,7 +10,9 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <ctime>
 
 #include "../core/DaxState.h"
 
@@ -27,6 +29,13 @@ namespace {
 constexpr const char* kXmlPaths[] = {"/vendor/etc/dolby/dax-default.xml", "/data/vendor/dolby/daxdefault.xml"};
 constexpr const char* kStatePath = "/data/vendor/dolby/daxoss.state";
 constexpr int32_t kGetIntParams = 0x47494e54, kGetStoredParams = 0x47534450, kDecoderClient = 0x43445544;
+// handleRequest / sendCommand ids (libdmshal DmsHalAidl).
+constexpr int32_t kGetActiveDevice = 0x47414456, kGetTuningDevices = 0x47415444, kGetTuningDevicesLen = 0x4741544c,
+                  kGetChannelCount = 0x47434843, kGetDapParam = 0x47444150, kGetIeqPresetName = 0x4749504e,
+                  kGetProfileName = 0x4750464e, kGetSelectedTuning = 0x47535444;
+constexpr int32_t kTrackChange = 0x4e415443, kSetActiveDevice = 0x53414456, kSetChannelCount = 0x53434843,
+                  kSetDapParam = 0x53444150, kSetIntParams = 0x53494e54, kSetSelectedTuning = 0x53535444;
+constexpr uint32_t kReloadTuning = 0x524c5446;  // 'RLTF' (setIntParam): reload the tuning XML
 
 // android::Parcel wire format: 4-byte aligned little-endian, vectors = int32 count + elements, bool = int32.
 struct In {
@@ -43,13 +52,50 @@ void put(std::vector<uint8_t>* out, const void* p, size_t n) {
     out->insert(out->end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
 }
 void putI32(std::vector<uint8_t>* out, int32_t v) { put(out, &v, 4); }
+void putCString(std::vector<uint8_t>* out, const std::string& str) {  // Parcel::writeCString: NUL, 4-byte padded
+    put(out, str.c_str(), str.size() + 1);
+    out->resize((out->size() + 3) & ~size_t(3), 0);
+}
 
 class Dms : public BnDms {
   public:
-    explicit Dms(dax::DaxModel base) : mBase(std::move(base)), mModel(mBase) {}
+    Dms(dax::DaxModel base, std::string xmlPath)
+        : mXmlPath(std::move(xmlPath)), mBase(std::move(base)), mModel(mBase) {}
 
     ScopedAStatus sendCommand(int32_t cmd, const std::vector<uint8_t>& data) override {
-        ALOGD("sendCommand 0x%08x (%zu bytes): ignored", cmd, data.size());
+        In in{data};
+        int32_t v;
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> l(mLock);
+            refresh();
+            switch (cmd) {
+                case kSetActiveDevice:  // held until the effect next rewrites the state, like nabu's this+0x94
+                    if (!in.i32(&v)) return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+                    mState.device = uint32_t(v);
+                    break;
+                case kSetChannelCount:
+                    if (!in.i32(&v)) return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+                    mState.channels = v;
+                    break;
+                case kSetIntParams: {  // int32[] keys + int64[] values; nabu acts on RLTF only
+                    int32_t n, key;
+                    if (!in.i32(&n) || n < 0) return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+                    for (int32_t i = 0; i < n && in.i32(&key); i++)
+                        if (uint32_t(key) == kReloadTuning) notify = reload();
+                    break;
+                }
+                case kTrackChange:  // shortcut: nabu's notifyAudioTrackChange not ported (no visible effect found)
+                    ALOGD("notifyAudioTrackChange (%zu bytes)", data.size());
+                    break;
+                default:
+                    // SSTD: tuning selection goes through the effect (libhwdap param 4), the single state writer.
+                    // SDAP: shortcut: raw DAP param writes not ported, add if a client sends them.
+                    ALOGW("sendCommand 0x%08x: not supported", cmd);
+                    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+            }
+        }
+        if (notify) broadcast({});
         return ScopedAStatus::ok();
     }
 
@@ -64,9 +110,36 @@ class Dms : public BnDms {
             refresh();
             putI32(ret, n);
             for (int32_t i = 0; i < n && in.i32(&key); i++) {
-                int64_t v = dax::dmsIntParam(mModel, mState, uint32_t(key));
+                int64_t v = intParam(uint32_t(key));
                 put(ret, &v, 8);
             }
+        } else if (req == kGetActiveDevice || req == kGetChannelCount) {
+            std::lock_guard<std::mutex> l(mLock);
+            refresh();
+            putI32(ret, req == kGetActiveDevice ? int32_t(mState.device) : mState.channels);
+        } else if (req == kGetTuningDevices || req == kGetTuningDevicesLen || req == kGetSelectedTuning) {
+            In in{data};
+            int32_t port;
+            if (!in.i32(&port) || port < 0 || port >= dax::DaxModel::kNumPorts)
+                return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+            std::lock_guard<std::mutex> l(mLock);
+            refresh();
+            const char* name = dax::DaxModel::kPorts[port];
+            std::string out;
+            if (req == kGetSelectedTuning) {
+                out = dax::selectedDevice(mModel, mState, name);
+            } else {
+                for (auto& id : mModel.tuningDevices(name)) out += id + " ";  // nabu: each name followed by a space
+            }
+            if (req == kGetTuningDevicesLen) putI32(ret, int32_t(out.size()));
+            else ret->assign(out.begin(), out.end());
+        } else if (req == kGetProfileName || req == kGetIeqPresetName) {
+            In in{data};
+            int32_t id;
+            if (!in.i32(&id)) return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+            std::lock_guard<std::mutex> l(mLock);
+            const dax::Profile* p = mModel.profile(id);
+            putCString(ret, req == kGetIeqPresetName ? mModel.ieqPresetName(id) : p ? p->name : "");
         } else if (req == kGetStoredParams) {
             // nabu's DMS answer on raphael: profile list {0}, flag set, no per-device caches; the decoders then
             // use their built-in tables. shortcut: no stored DAP params; serve DaxModel sets if a decoder needs them.
@@ -75,24 +148,66 @@ class Dms : public BnDms {
             putI32(ret, 1);
             putI32(ret, 0);
         } else {
+            // GDAP: shortcut: raw DAP param reads (nabu packAndReceiveParam) not ported; libhwdap's one use, IEQ
+            // preset names, is answered by the effect itself.
+            (void)kGetDapParam, (void)kSetDapParam, (void)kSetSelectedTuning;
             ALOGW("handleRequest 0x%08x: not supported", req);
             return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
         }
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus registerCallback(int32_t id, const std::shared_ptr<IDmsCallbacks>&,
+    // nabu registerClient/unregisterClient: clients keyed by type + uid; types 1..4 are decoders (DCCP, CLTP),
+    // 7 is game DAP (DGEA). Every (un)registration sends all clients a {-1} DAP param update ('regc').
+    ScopedAStatus registerCallback(int32_t id, const std::shared_ptr<IDmsCallbacks>& cb,
                                    const std::vector<uint8_t>& data) override {
-        // The decoders only register to get DAP param pushes, which nabu's DMS never sends them.
+        if (id != kDecoderClient) return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
         In in{data};
         int32_t type = -1, uid = 0;
-        in.i32(&type), in.i32(&uid);
-        ALOGD("registerCallback 0x%08x type %d uid %08x", id, type, uid);
-        return id == kDecoderClient ? ScopedAStatus::ok() : ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        in.i32(&uid), in.i32(&type);  // libdmshal writes uid, then type
+        if (!cb) {  // the Sony decoders register without a client: nabu logs it and keeps nothing
+            ALOGW("registerClient got NULL client (type = %d, uid = %u)", type, uid);
+            return ScopedAStatus::ok();
+        }
+        ALOGD("registerClient(type = %d, uid = %u)", type, uid);
+        {
+            std::lock_guard<std::mutex> l(mLock);
+            uint32_t key = uint32_t(type) + uint32_t(uid);
+            if (mClients.count(key)) {
+                ALOGW("register uid already existing 0x%x", key);
+            } else {
+                mClients[key] = {type, cb};
+                if (unsigned(type) - 1 < 4) mDecoders++;
+            }
+            if (unsigned(type) - 1 < 4) mLastCodec = type;
+            else if (type == 7) mGameDap = 1;
+        }
+        broadcast(kRegc);
+        return ScopedAStatus::ok();
     }
     ScopedAStatus unregisterCallback(int32_t id, const std::shared_ptr<IDmsCallbacks>&,
-                                     const std::vector<uint8_t>&) override {
-        return id == kDecoderClient ? ScopedAStatus::ok() : ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+                                     const std::vector<uint8_t>& data) override {
+        if (id != kDecoderClient) return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        In in{data};
+        int32_t type = -1, uid = 0;
+        in.i32(&uid), in.i32(&type);  // libdmshal writes uid, then type
+        {
+            std::lock_guard<std::mutex> l(mLock);
+            auto it = mClients.find(uint32_t(type) + uint32_t(uid));
+            if (it == mClients.end()) {
+                ALOGE("unregisterClient() uid %u does not exist", uint32_t(type) + uint32_t(uid));
+                return ScopedAStatus::ok();
+            }
+            int t = it->second.type;
+            mClients.erase(it);
+            if (unsigned(t) - 1 < 4) mDecoders--;
+            if (t == 7) {
+                mGameDap = 0;
+                for (auto& [k, c] : mClients) mGameDap |= c.type == 7;
+            }
+        }
+        broadcast(kRegc);
+        return ScopedAStatus::ok();
     }
     ScopedAStatus registerVqeCallback(const std::shared_ptr<IVqeCallbacks>&) override { return ScopedAStatus::ok(); }
     ScopedAStatus unregisterVqeCallback(const std::shared_ptr<IVqeCallbacks>&) override {
@@ -100,11 +215,58 @@ class Dms : public BnDms {
     }
 
   private:
+    struct Client {
+        int type;
+        std::shared_ptr<IDmsCallbacks> cb;
+    };
+    static inline const std::vector<uint8_t> kRegc = {0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0};  // int64 0xffffffff
+    std::map<uint32_t, Client> mClients;
+    int mDecoders = 0, mLastCodec = 0, mGameDap = 0;
+    int64_t mLastDeviceQueryMs = 0;
     std::mutex mLock;
-    const dax::DaxModel mBase;
+    const std::string mXmlPath;
+    dax::DaxModel mBase;
     dax::DaxModel mModel;
     dax::DaxState mState;
     struct timespec mMtime = {-1, 0};
+
+    // onDapParamUpdate through libdmshal's DmsHalAidlCallBacks::onEvent (raw bytes). oneway, so no reply to wait on.
+    void broadcast(const std::vector<uint8_t>& data) {
+        std::vector<std::shared_ptr<IDmsCallbacks>> cbs;
+        {
+            std::lock_guard<std::mutex> l(mLock);
+            for (auto& [k, c] : mClients) cbs.push_back(c.cb);
+        }
+        for (auto& cb : cbs)
+            if (!cb->onEvent(kDecoderClient, data).isOk()) ALOGE("Call client failed");
+    }
+
+    int64_t intParam(uint32_t key) {  // mLock held
+        switch (key) {
+            case 0x41444556:  // ADEV: nabu stamps the query time (CLTM)
+                timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);  // android::uptimeMillis
+                mLastDeviceQueryMs = int64_t(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+                return mState.device;
+            case 0x434c544d: return mLastDeviceQueryMs;  // CLTM
+            case 0x434c5450: return mLastCodec;          // CLTP: last registered codec type
+            case 0x44434350: return mDecoders != 0;      // DCCP: hasDecCP
+            case 0x44474541: return mGameDap;            // DGEA: game DAP registered
+            default: return dax::dmsIntParam(mModel, mState, key);
+        }
+    }
+
+    bool reload() {  // mLock held. RLTF: reload the tuning XML, keep the state
+        dax::DaxModel m;
+        std::string err;
+        if (!m.load(mXmlPath, &err)) {
+            ALOGE("reload %s: %s", mXmlPath.c_str(), err.c_str());
+            return false;
+        }
+        mBase = std::move(m);
+        mModel = dax::applyState(mBase, mState);
+        return true;
+    }
 
     void refresh() {  // re-read the state file when the effect has rewritten it
         struct stat s{};
@@ -127,7 +289,7 @@ int main() {
         return 1;
     }
     ABinderProcess_setThreadPoolMaxThreadCount(1);
-    auto dms = ndk::SharedRefBase::make<Dms>(std::move(model));
+    auto dms = ndk::SharedRefBase::make<Dms>(std::move(model), xml);
     const std::string name = std::string(Dms::descriptor) + "/default";
     if (AServiceManager_addService(dms->asBinder().get(), name.c_str()) != STATUS_OK) {
         ALOGE("addService %s failed", name.c_str());

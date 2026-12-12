@@ -78,8 +78,34 @@ int main(int argc, char** argv) {
     assert(calls.size() == 4 && calls[2].ci.acdbId == 10 && calls[2].ci.topology == 0x1000a101);
     // HAL reports the real ACDB id: recommit with it.
     calls.clear();
-    e.onDeviceConfig(0x8, 48000, 10012, 0x11130);
+    e.onDeviceConfig(0x8, 48000, 10012, 0x11130, 0);
     assert(calls.size() == 4 && calls[0].ci.acdbId == 10012);
+    // Speaker + headphone combo route carrying the speaker's ACDB id: libhwdap ignores it, nothing commits.
+    calls.clear();
+    e.onDeviceConfig(0xa, 48000, 10011, 0x11130, 0);
+    assert(calls.empty());
+    // HAL profile request (data 1..3 -> profiles 2, 1, 8): profile only, no device update.
+    e.onDeviceConfig(0x8, 48000, 10012, 0x11130, 3);
+    assert(e.getCpdp(DapEngine::kCpdp + DapEngine::kCmdProfile, out, 4, &n) == 0 && out[0] == 8);
+    e.onDeviceConfig(0x8, 48000, 10012, 0x11130, 1);
+    assert(e.getCpdp(DapEngine::kCpdp + DapEngine::kCmdProfile, out, 4, &n) == 0 && out[0] == 2);
+    set(e, {DapEngine::kCmdProfile, 1, 0});
+
+    // Tuning selection (libhwdap params 1/2/4) and names (6/7/8).
+    const std::string spk = "default_internal_speaker speaker_landscape default_internal_speaker_270 "
+                            "speaker_landscape_270 speaker_portrait ";
+    assert(e.tuningList(0) == spk && e.tuningDevice(0) == "default_internal_speaker");
+    assert(e.tuningList(3) == "default_headphone headphone " && e.tuningList(7).empty());
+    assert(e.setTuningDevice(0, "headphone") != 0 && e.setTuningDevice(7, "x") != 0);
+    calls.clear();
+    assert(e.setTuningDevice(0, "speaker_portrait") == 0 && e.tuningDevice(0) == "speaker_portrait");
+    e.setOutputDevice(0x2);  // the speaker set now comes from the portrait tuning: full commit
+    assert(calls.size() == 4 && calls[2].ci.acdbId == 10011);
+    e.setOutputDevice(0x8);
+    assert(e.profileName(2) == "Music" && e.profileName(99).empty());
+    assert(e.ieqPresetName(2) == "balanced" && e.ieqPresetName(0).empty());
+    assert(e.formatVersion() == 3004001);
+    e.setChannelCount(6);
 
     // Disable: off set only.
     calls.clear();
@@ -106,7 +132,8 @@ int main(int argc, char** argv) {
     DaxModel base;
     assert(base.load(argv[1], &err));
     DaxState st = readState(state);
-    assert(st.profile == 2 && st.dsOn && st.device == 0x8);
+    assert(st.profile == 2 && st.dsOn && st.device == 0x8 && st.channels == 6);
+    assert(st.tuning.at("internal_speaker") == "speaker_portrait");
     DaxModel m = applyState(base, st);
     assert(dmsIntParam(m, st, 0x4441504f /* OPAD */) == 1 && dmsIntParam(m, st, 0x41444556 /* VEDA */) == 8);
     assert(dmsIntParam(m, st, 0x53504b4d /* MKPS */) == 0 && dmsIntParam(m, st, 0x41504d4f /* OMPA */) == 0);
@@ -117,6 +144,13 @@ int main(int argc, char** argv) {
     st.profile = 4;
     assert(dmsIntParam(m, st, 0x41504d4f) == 1);  // Mobility_default
     assert(dmsIntParam(m, st, 0x42425f48) == -1);
+    assert(dmsIntParam(m, st, 0x53504b50 /* SPKP */) == 1 && dmsIntParam(m, st, 0x43484354 /* CHCT */) == 6);
+    assert(dmsIntParam(m, st, 0x44544656 /* DTFV */) == 3004001);
+    assert(dmsIntParam(m, st, 0x44465341 /* DFSA */) == 10 && dmsIntParam(m, st, 0x44485341 /* DHSA */) == 10);
+    printf("DVLA %lld DDSA %lld\n", (long long)dmsIntParam(m, st, 0x44564c41),
+           (long long)dmsIntParam(m, st, 0x44445341));
+    st.tuning.clear();
+    assert(dmsIntParam(m, st, 0x53504b50) == 0);  // default speaker tuning is landscape
     set(e2, {DapEngine::kCmdReset, 1, 0});
     DapEngine e3;
     assert(e3.init(argv[1], state, {fakeRegister, fakeEnable, fakeDisable, fakeSet}, &err));

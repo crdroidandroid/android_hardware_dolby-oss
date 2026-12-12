@@ -48,9 +48,14 @@ const char* const kOffSwitches[] = {"deon", "dvle", "ieon", "dvme", "dom",  "msc
                                     "mdee", "mave", "mvbe", "ngon", "rvse", "ceon", "geon", "aoon",
                                     "beon", "vbm",  "bexe", "rsse", "hpon", "bmde", "aron"};
 
-// Output device class -> endpoint_port of the tuning the DMS used for it.
-const std::pair<uint32_t, const char*> kDevicePorts[] = {
-    {0x2, "internal_speaker"}, {0x8, "headphone"}, {0x80, "bluetooth"}, {0x4000, "usb"}};
+// Device classes with their own tuning (portForDevice gives the endpoint port).
+const uint32_t kTunedDevices[] = {0x2, 0x8, 0x80, 0x4000};
+
+// libhwdap eventCallback: HAL "data" 1..3 -> DMS profile (table at 0x17eb8), anything else -> 0.
+int halProfile(uint32_t data) {
+    static const int kTable[] = {2, 1, 8};
+    return data - 1 < 3 ? kTable[data - 1] : 0;
+}
 
 // The DMS dom ([virtualizer, endpoint, orientation, per-layout mix matrices]) becomes the DSP's 18-word
 // processing-mode struct: libhwdap QdspDriver::setParam, template at 0x17e70.
@@ -88,14 +93,9 @@ bool DapEngine::init(const std::string& xmlPath, const std::string& statePath, c
     mDsOn = st.dsOn;  // the DMS keeps DS on/off across restarts; the device comes from the HAL instead
     for (auto& [p, id, v] : st.sets)
         if (mModel.setParameter(p, id, v)) mUserSets[{p, id}] = v;
-    for (auto& [dev, port] : kDevicePorts) {
-        const Tuning* t = mModel.tuningForPort(port);
-        if (!t) {
-            *err = std::string("no tuning for port ") + port;
-            return false;
-        }
-        mTunings[dev] = t;
-    }
+    mSelected = st.tuning;
+    mChannels = st.channels;
+    if (!selectTunings(err)) return false;
     mGef = gef;
     mHandle = mGef.registerSession(0x9d4921da, 0x4f298225, 0x5339aefa, 0xaabc047a);
     if (!mHandle) {
@@ -106,6 +106,20 @@ bool DapEngine::init(const std::string& xmlPath, const std::string& statePath, c
     for (const char* k : kOffSwitches) off[k] = {0};
     update(kDevOff, off);
     refresh();
+    return true;
+}
+
+bool DapEngine::selectTunings(std::string* err) {
+    DaxState st;
+    st.tuning = mSelected;
+    for (uint32_t dev : kTunedDevices) {
+        const Tuning* t = selectedTuning(mModel, st, portForDevice(dev));
+        if (!t) {
+            if (err) *err = std::string("no tuning for port ") + portForDevice(dev);
+            return false;
+        }
+        mTunings[dev] = t;
+    }
     return true;
 }
 
@@ -226,14 +240,21 @@ void DapEngine::setOutputDevice(uint32_t halDevices) {
     commit(mActive ? kDevShared : kDevOff, false);
 }
 
-void DapEngine::onDeviceConfig(uint32_t halDevices, uint32_t sampleRate, uint32_t acdbId, uint32_t appType) {
+void DapEngine::onDeviceConfig(uint32_t halDevices, uint32_t sampleRate, uint32_t acdbId, uint32_t appType,
+                               uint32_t data) {
     if ((appType | 4) != 0x11134 || (halDevices & 0x401) || sampleRate < 32000) return;
+    if (data > 0) {  // libhwdap: a HAL profile request only selects the profile, no device update
+        int32_t cmd[] = {kCmdProfile, 1, halProfile(data)};
+        setCpdp(cmd, 3);
+        return;
+    }
     {
         std::lock_guard<std::mutex> l(mLock);
         uint32_t dev = deviceClass(halDevices);
-        // shortcut: libhwdap's combo-device ACDB rule and the "data > 0" profile override are not ported;
-        // add them if a speaker+headphone combo route or a HAL-driven profile shows up in a capture.
-        if (mAcdb[dev] != acdbId) {
+        if (mAcdb[dev] != acdbId && (halDevices & 0x2) && dev != 2 && mAcdb[2] == acdbId) {
+            // libhwdap: speaker + other route; the speaker's ACDB id is not the other device's calibration
+            ALOGD("Ignore ACDB id %u for combo device 0x%x", acdbId, halDevices);
+        } else if (mAcdb[dev] != acdbId) {
             mAcdb[dev] = acdbId;
             mDeviceCommitted = false;
         }
@@ -291,10 +312,64 @@ void DapEngine::saveState() {
             for (int32_t x : v) f << " " << x;
             f << "\n";
         }
-        f << "profile " << mProfile << "\ndson " << mDsOn << "\ndevice " << mDevice << "\n";
+        f << "profile " << mProfile << "\ndson " << mDsOn << "\ndevice " << mDevice << "\nchannels " << mChannels
+          << "\n";
+        for (auto& [port, id] : mSelected) f << "tuning " << port << " " << id << "\n";
         if (!f) return;
     }
     std::rename(tmp.c_str(), mStatePath.c_str());  // atomic replace: a crash never leaves half a file
+}
+
+void DapEngine::setChannelCount(int channels) {
+    std::lock_guard<std::mutex> l(mLock);
+    if (channels == mChannels) return;
+    mChannels = channels;
+    saveState();
+}
+
+int DapEngine::setTuningDevice(int port, const std::string& id) {
+    if (port < 0 || port >= DaxModel::kNumPorts) return -22;
+    std::lock_guard<std::mutex> l(mLock);
+    const char* name = DaxModel::kPorts[port];
+    if (!mModel.tuningForDevice(name, id)) return -22;  // DsManager::setSelectedTuning validates the same way
+    mSelected[name] = id;
+    selectTunings(nullptr);
+    saveState();
+    refresh();
+    commit(mActive ? kDevShared : kDevOff, true);
+    return 0;
+}
+
+std::string DapEngine::tuningDevice(int port) {
+    if (port < 0 || port >= DaxModel::kNumPorts) return "";
+    std::lock_guard<std::mutex> l(mLock);
+    DaxState st;
+    st.tuning = mSelected;
+    return selectedDevice(mModel, st, DaxModel::kPorts[port]);
+}
+
+std::string DapEngine::tuningList(int port) {
+    if (port < 0 || port >= DaxModel::kNumPorts) return "";
+    std::lock_guard<std::mutex> l(mLock);
+    std::string out;
+    for (auto& id : mModel.tuningDevices(DaxModel::kPorts[port])) out += id + " ";
+    return out;
+}
+
+std::string DapEngine::profileName(int profile) {
+    std::lock_guard<std::mutex> l(mLock);
+    const Profile* p = mModel.profile(profile);
+    return p ? p->name : "";
+}
+
+std::string DapEngine::ieqPresetName(int preset) {
+    std::lock_guard<std::mutex> l(mLock);
+    return mModel.ieqPresetName(preset);
+}
+
+int DapEngine::formatVersion() {
+    std::lock_guard<std::mutex> l(mLock);
+    return mModel.formatVersion();
 }
 
 int DapEngine::getCpdp(int32_t param, int32_t* out, size_t maxValues, size_t* nOut) {

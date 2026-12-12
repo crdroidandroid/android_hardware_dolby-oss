@@ -56,8 +56,17 @@ class DapEngine {
 
     void setEnabled(bool fxEnabled);      // EFFECT_CMD_ENABLE / DISABLE
     void setOutputDevice(uint32_t halDevices);  // EFFECT_CMD_SET_DEVICE (audio_devices_t bits)
-    // GEF device-config event from the audio HAL (gef eventCallback, type 1).
-    void onDeviceConfig(uint32_t halDevices, uint32_t sampleRate, uint32_t acdbId, uint32_t appType);
+    // GEF device-config event from the audio HAL (gef eventCallback, type 1). data > 0 is a HAL profile request.
+    void onDeviceConfig(uint32_t halDevices, uint32_t sampleRate, uint32_t acdbId, uint32_t appType, uint32_t data);
+    void setChannelCount(int channels);  // effect output channels, reported to the DMS (libhwdap setConfig)
+
+    // Tuning selection and names (libhwdap getParam 1/2/4/6/7/8, setParam 4). port = DMS Port enum (0..6).
+    int setTuningDevice(int port, const std::string& id);
+    std::string tuningDevice(int port);
+    std::string tuningList(int port);  // device ids, each followed by a space
+    std::string profileName(int profile);
+    std::string ieqPresetName(int preset);
+    int formatVersion();
 
     void* gefHandle() const { return mHandle; }
     static uint32_t deviceClass(uint32_t halDevices);  // HAL bits -> libhwdap device class (2/8/0x80/...)
@@ -74,6 +83,9 @@ class DapEngine {
     GefApi mGef{};
     void* mHandle = nullptr;
     std::map<uint32_t, const Tuning*> mTunings;  // device class -> tuning
+    std::map<std::string, std::string> mSelected;  // endpoint port -> selected tuning device (absent = default)
+    int mChannels = 2;
+    bool selectTunings(std::string* err);
     std::map<uint32_t, Cache> mCache;            // device (incl. kDevOff / kDevShared) -> params
     std::map<uint32_t, uint32_t> mAcdb = {{2, 10011}, {8, 10}, {0x400, 18}, {0x80, 10}, {0x4000, 10}};
     std::map<uint32_t, uint32_t> mRate;
