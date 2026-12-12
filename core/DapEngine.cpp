@@ -1,6 +1,9 @@
 #include "DapEngine.h"
 
 #include <cstring>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
 #ifdef __ANDROID__
@@ -48,6 +51,20 @@ const char* const kOffSwitches[] = {"deon", "dvle", "ieon", "dvme", "dom",  "msc
 const std::pair<uint32_t, const char*> kDevicePorts[] = {
     {0x2, "internal_speaker"}, {0x8, "headphone"}, {0x80, "bluetooth"}, {0x4000, "usb"}};
 
+// The DMS dom ([virtualizer, endpoint, orientation, per-layout mix matrices]) becomes the DSP's 18-word
+// processing-mode struct: libhwdap QdspDriver::setParam, template at 0x17e70.
+Values domToDsp(uint32_t dev, const Values& dom) {
+    Values d = {1, 2, 16384, 0, 0, 16384, 11583, 11583, 8192, 8192, 16384, 0, 0, 16384, 16384, 0, 0, 16384};
+    if (dom[0] != 0) d[0] = dom[1] == 1 ? 8 : dom[1] == 0 ? 10 : 1;  // headphone / speaker virtualizer
+    // shortcut: libhwdap's mono-speaker override ({0, 1}) is left out: raphael has stereo speakers
+    if (dev == 0x2 && dom.size() > 2 && dom[2] == 0) {
+        d[0] = 0;
+        d[1] = 2;
+        d[2] = d[3] = 0x4000;
+    }
+    return d;
+}
+
 }  // namespace
 
 uint32_t DapEngine::deviceClass(uint32_t d) {
@@ -60,9 +77,26 @@ uint32_t DapEngine::deviceClass(uint32_t d) {
     return (d & 0x400003) ? 0x2 : 0;
 }
 
-bool DapEngine::init(const std::string& xmlPath, const GefApi& gef, std::string* err) {
+bool DapEngine::init(const std::string& xmlPath, const std::string& statePath, const GefApi& gef,
+                     std::string* err) {
     std::lock_guard<std::mutex> l(mLock);
     if (!mModel.load(xmlPath, err)) return false;
+    mStatePath = statePath;
+    // State file: "profile <p>" and "set <profile> <id> <values...>" lines, replayed in order.
+    std::ifstream st(statePath);
+    for (std::string line; std::getline(st, line);) {
+        std::istringstream ls(line);
+        std::string kind;
+        int a, b, x;
+        if (!(ls >> kind >> a)) continue;
+        if (kind == "profile" && mModel.hasProfile(a)) {
+            mProfile = a;
+        } else if (kind == "set" && ls >> b) {
+            Values v;
+            while (ls >> x) v.push_back(x);
+            if (mModel.setParameter(a, b, v)) mUserSets[{a, b}] = v;
+        }
+    }
     for (auto& [dev, port] : kDevicePorts) {
         const Tuning* t = mModel.tuningForPort(port);
         if (!t) {
@@ -84,9 +118,25 @@ bool DapEngine::init(const std::string& xmlPath, const GefApi& gef, std::string*
     return true;
 }
 
-void DapEngine::update(uint32_t dev, const ParamSet& set) {
+void DapEngine::update(uint32_t dev, const ParamSet& in) {
+    ParamSet set = in;
+    auto dom = set.find("dom");
+    if (dom != set.end()) {
+        if (dom->second.empty() || (dom->second[0] != 0 && dom->second.size() < 3)) {
+            ALOGE("dom too short with virtualizer on, dropped");  // libhwdap rejects it the same way
+            set.erase(dom);
+        } else {
+            dom->second = domToDsp(dev, dom->second);
+        }
+    }
     Cache& c = mCache[dev];
     for (auto& [k, v] : set) {
+        if (dev == kDevShared) {
+            // libhwdap: a shared param that is set marks the same param modified in every device cache,
+            // so a device value that overrides it is sent again
+            for (auto& [d, other] : mCache)
+                if (d != kDevShared && other.count(k)) other[k].modified = true;
+        }
         auto it = c.find(k);
         if (it == c.end()) {
             c[k] = Entry{v, true};
@@ -217,18 +267,41 @@ int DapEngine::setCpdp(const int32_t* v, size_t n) {
             break;
         case kCmdReset:
             mModel.resetProfile(v[2]);
+            for (auto it = mUserSets.begin(); it != mUserSets.end();)
+                it = it->first.first == v[2] ? mUserSets.erase(it) : std::next(it);
             break;
-        case kCmdSetProfileParam:
+        case kCmdSetProfileParam: {
             // {cmd, n+1, profile, id, n values}: the count covers id + values, not the profile
-            if (v[1] < 2 || size_t(v[1]) + 3 > n || !mModel.setParameter(v[2], v[3], Values(v + 4, v + 3 + v[1])))
-                return -22;
+            if (v[1] < 2 || size_t(v[1]) + 3 > n) return -22;
+            Values vals(v + 4, v + 3 + v[1]);
+            if (!mModel.setParameter(v[2], v[3], vals)) return -22;
+            mUserSets[{v[2], v[3]}] = vals;
             break;
+        }
         default:
             return -22;
     }
+    saveState();
     refresh();
     commit(mActive ? kDevShared : kDevOff, true);
     return 0;
+}
+
+void DapEngine::saveState() {
+    if (mStatePath.empty()) return;
+    std::string tmp = mStatePath + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        // shortcut: ids are replayed in id order, not set order; fine while no id overrides another
+        for (auto& [k, v] : mUserSets) {
+            f << "set " << k.first << " " << k.second;
+            for (int32_t x : v) f << " " << x;
+            f << "\n";
+        }
+        f << "profile " << mProfile << "\n";
+        if (!f) return;
+    }
+    std::rename(tmp.c_str(), mStatePath.c_str());  // atomic replace: a crash never leaves half a file
 }
 
 int DapEngine::getCpdp(int32_t param, int32_t* out, size_t maxValues, size_t* nOut) {

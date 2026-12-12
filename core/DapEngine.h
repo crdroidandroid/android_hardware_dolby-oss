@@ -46,7 +46,9 @@ class DapEngine {
                              kCmdProfile = 0xA000000, kCmdReset = 0xC000000;
     static constexpr uint32_t kDevOff = 0, kDevShared = 0x40000000;
 
-    bool init(const std::string& xmlPath, const GefApi& gef, std::string* err);
+    // statePath: file keeping the selected profile and the user settings across restarts, like the DMS
+    // database ("" = none).
+    bool init(const std::string& xmlPath, const std::string& statePath, const GefApi& gef, std::string* err);
 
     // App side. setCpdp takes {cmd, count, values...}; getCpdp the effect param (5 + cmd or a get key).
     int setCpdp(const int32_t* v, size_t n);
@@ -75,10 +77,14 @@ class DapEngine {
     std::map<uint32_t, Cache> mCache;            // device (incl. kDevOff / kDevShared) -> params
     std::map<uint32_t, uint32_t> mAcdb = {{2, 10011}, {8, 10}, {0x400, 18}, {0x80, 10}, {0x4000, 10}};
     std::map<uint32_t, uint32_t> mRate;
-    int mProfile = 0;  // shortcut: the DMS restored its last profile from a DB; the app re-applies its own on start
+    int mProfile = 0;
+    std::string mStatePath;
+    std::map<std::pair<int, int>, Values> mUserSets;  // (profile, id) -> values set by the app since its reset
+
+    void saveState();
     bool mDsOn = false, mFxEnabled = false, mActive = false;
     uint32_t mDevice = 2;
-    bool mDeviceCommitted = false;
+    bool mDeviceCommitted = true;  // libhwdap's constructor sets this flag too
 
     void refresh();  // recompute all sets from the model, mark changes (libhwdap: DMS callback)
     void update(uint32_t dev, const ParamSet& set);

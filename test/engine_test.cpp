@@ -38,7 +38,9 @@ int main(int argc, char** argv) {
     assert(argc == 2);
     DapEngine e;
     std::string err;
-    if (!e.init(argv[1], {fakeRegister, fakeEnable, fakeDisable, fakeSet}, &err)) {
+    const char* state = "engine_test.state";
+    remove(state);
+    if (!e.init(argv[1], state, {fakeRegister, fakeEnable, fakeDisable, fakeSet}, &err)) {
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
@@ -87,6 +89,21 @@ int main(int argc, char** argv) {
     // Bad input is rejected.
     int32_t bad[] = {DapEngine::kCmdSetProfileParam, 50, 0, 105};
     assert(e.setCpdp(bad, 4) != 0);
+
+    // Same device again: nothing (already committed); profile persists across engine restarts.
+    calls.clear();
+    e.setOutputDevice(0x8);
+    assert(calls.empty());
+    set(e, {DapEngine::kCmdProfile, 1, 2});
+    DapEngine e2;
+    assert(e2.init(argv[1], state, {fakeRegister, fakeEnable, fakeDisable, fakeSet}, &err));
+    assert(e2.getCpdp(DapEngine::kCpdp + DapEngine::kCmdProfile, out, 4, &n) == 0 && out[0] == 2);
+    assert(e2.getCpdp(0x1000005 + (105 << 16), out, 4, &n) == 0 && out[0] == 1);  // profile 0 DE stays on
+    set(e2, {DapEngine::kCmdReset, 1, 0});
+    DapEngine e3;
+    assert(e3.init(argv[1], state, {fakeRegister, fakeEnable, fakeDisable, fakeSet}, &err));
+    assert(e3.getCpdp(0x1000005 + (105 << 16), out, 4, &n) == 0 && out[0] == 0);  // reset forgets it
+    remove(state);
 
     printf("engine_test OK (device set %zu params)\n", full);
     return 0;

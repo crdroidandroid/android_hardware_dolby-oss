@@ -66,7 +66,7 @@ void initEngine() {
     auto* e = new dax::DapEngine;
     std::string err;
     const char* xml = kXmlPaths[access(kXmlPaths[0], R_OK) == 0 ? 0 : 1];
-    if (!e->init(xml, gef, &err)) {
+    if (!e->init(xml, "/data/vendor/dolby/daxoss.state", gef, &err)) {
         ALOGE("init (%s): %s", xml, err.c_str());
         delete e;
         return;
