@@ -1,4 +1,5 @@
 #include "DapEngine.h"
+#include "DaxState.h"
 
 #include <cstring>
 #include <cstdio>
@@ -82,21 +83,11 @@ bool DapEngine::init(const std::string& xmlPath, const std::string& statePath, c
     std::lock_guard<std::mutex> l(mLock);
     if (!mModel.load(xmlPath, err)) return false;
     mStatePath = statePath;
-    // State file: "profile <p>" and "set <profile> <id> <values...>" lines, replayed in order.
-    std::ifstream st(statePath);
-    for (std::string line; std::getline(st, line);) {
-        std::istringstream ls(line);
-        std::string kind;
-        int a, b, x;
-        if (!(ls >> kind >> a)) continue;
-        if (kind == "profile" && mModel.hasProfile(a)) {
-            mProfile = a;
-        } else if (kind == "set" && ls >> b) {
-            Values v;
-            while (ls >> x) v.push_back(x);
-            if (mModel.setParameter(a, b, v)) mUserSets[{a, b}] = v;
-        }
-    }
+    DaxState st = readState(statePath);
+    if (mModel.hasProfile(st.profile)) mProfile = st.profile;
+    mDsOn = st.dsOn;  // the DMS keeps DS on/off across restarts; the device comes from the HAL instead
+    for (auto& [p, id, v] : st.sets)
+        if (mModel.setParameter(p, id, v)) mUserSets[{p, id}] = v;
     for (auto& [dev, port] : kDevicePorts) {
         const Tuning* t = mModel.tuningForPort(port);
         if (!t) {
@@ -231,6 +222,7 @@ void DapEngine::setOutputDevice(uint32_t halDevices) {
     if ((dev == mDevice && mDeviceCommitted) || (dev & 0x8401) || !dev) return;
     mDevice = dev;
     mDeviceCommitted = true;
+    saveState();  // the OSS DMS reports it to the decoders
     commit(mActive ? kDevShared : kDevOff, false);
 }
 
@@ -259,6 +251,7 @@ int DapEngine::setCpdp(const int32_t* v, size_t n) {
     switch (v[0]) {
         case kCmdEnable:
             mDsOn = v[2] != 0;
+            saveState();
             applyEnabled();
             return 0;
         case kCmdProfile:
@@ -298,7 +291,7 @@ void DapEngine::saveState() {
             for (int32_t x : v) f << " " << x;
             f << "\n";
         }
-        f << "profile " << mProfile << "\n";
+        f << "profile " << mProfile << "\ndson " << mDsOn << "\ndevice " << mDevice << "\n";
         if (!f) return;
     }
     std::rename(tmp.c_str(), mStatePath.c_str());  // atomic replace: a crash never leaves half a file

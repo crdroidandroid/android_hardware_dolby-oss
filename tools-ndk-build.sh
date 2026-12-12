@@ -11,6 +11,6 @@ $B/armv7a-linux-androideabi30-clang++ -std=c++17 -O2 -fPIC -shared -fvisibility=
     -isystem $AOSP/libhardware/include -isystem $AOSP/media/audio/include -isystem $AOSP/core/libcutils/include \
     -isystem $AOSP/core/libsystem/include -isystem $AOSP/core/libutils/include -isystem $AOSP/logging/liblog/include \
     -isystem $AOSP/expat \
-    core/DapEngine.cpp core/DaxModel.cpp core/DaxXml.cpp effect/DapEffect.cpp "$EXPAT" -llog -ldl \
+    core/DapEngine.cpp core/DaxModel.cpp core/DaxState.cpp core/DaxXml.cpp effect/DapEffect.cpp "$EXPAT" -llog -ldl \
     -Wl,-soname,libdaxoss.so -o out/libdaxoss.so
 echo out/libdaxoss.so

@@ -7,6 +7,7 @@ cc_library_shared {
     srcs: [
         "core/DapEngine.cpp",
         "core/DaxModel.cpp",
+        "core/DaxState.cpp",
         "core/DaxXml.cpp",
         "effect/DapEffect.cpp",
     ],
@@ -16,4 +17,28 @@ cc_library_shared {
     ],
     header_libs: ["libhardware_headers"],
     cflags: ["-Wall", "-Werror", "-fvisibility=hidden"],
+}
+
+// OSS Dolby Manager Service for the Sony C2 decoders (dms/DmsService.cpp). Vendor build = vendor libbinder,
+// so it registers on /dev/vndbinder, where libdmshal looks it up. dms/gen is `aidl --lang=ndk` output of
+// dms/aidl (command in dms/README.md), committed so no frozen aidl_interface API dump is needed.
+cc_binary {
+    name: "daxoss-dms",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["dms/daxoss-dms.rc"],
+    srcs: [
+        "core/DaxModel.cpp",
+        "core/DaxState.cpp",
+        "core/DaxXml.cpp",
+        "dms/DmsService.cpp",
+        "dms/gen/src/vendor/dolby/dms/*.cpp",
+    ],
+    local_include_dirs: ["dms/gen/include"],
+    shared_libs: [
+        "libbinder_ndk",
+        "libexpat",
+        "liblog",
+    ],
+    cflags: ["-Wall", "-Werror", "-DBINDER_STABILITY_SUPPORT"],
 }

@@ -152,6 +152,7 @@ bool DaxModel::load(const std::string& xmlPath, std::string* err) {
             Profile p;
             p.id = attrInt(n, "id");
             if (const std::string* nm = n.attr("name")) p.name = *nm;
+            if (const std::string* g = n.attr("group")) p.group = *g;
             ProfileState& s = p.defaults;
             for (int ep = 0; ep < kNumEndpoints; ep++) {
                 // TuningFileParser::parseProfileEndpoint seeds these before reading the XML.

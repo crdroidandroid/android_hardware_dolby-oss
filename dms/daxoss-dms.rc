@@ -1,0 +1,4 @@
+service vendor.daxoss-dms /vendor/bin/hw/daxoss-dms
+    class hal
+    user media
+    group audio

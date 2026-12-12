@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "../core/DapEngine.h"
+#include "../core/DaxState.h"
 
 using namespace dax;
 
@@ -99,6 +100,23 @@ int main(int argc, char** argv) {
     assert(e2.init(argv[1], state, {fakeRegister, fakeEnable, fakeDisable, fakeSet}, &err));
     assert(e2.getCpdp(DapEngine::kCpdp + DapEngine::kCmdProfile, out, 4, &n) == 0 && out[0] == 2);
     assert(e2.getCpdp(0x1000005 + (105 << 16), out, 4, &n) == 0 && out[0] == 1);  // profile 0 DE stays on
+    assert(e2.getCpdp(DapEngine::kCpdp, out, 4, &n) == 0 && out[0] == 1);  // DS on persists too
+
+    // What the OSS DMS reads back from the same file and reports to the decoders.
+    DaxModel base;
+    assert(base.load(argv[1], &err));
+    DaxState st = readState(state);
+    assert(st.profile == 2 && st.dsOn && st.device == 0x8);
+    DaxModel m = applyState(base, st);
+    assert(dmsIntParam(m, st, 0x4441504f /* OPAD */) == 1 && dmsIntParam(m, st, 0x41444556 /* VEDA */) == 8);
+    assert(dmsIntParam(m, st, 0x53504b4d /* MKPS */) == 0 && dmsIntParam(m, st, 0x41504d4f /* OMPA */) == 0);
+    assert(dmsIntParam(m, st, 0x4445414d /* MAED */) == 0);  // profile 2 DE off
+    st.profile = 0;  // DE on in profile 0 (set above): the amount
+    Values amt;
+    assert(m.getParameter(0, 108, &amt) && dmsIntParam(m, st, 0x4445414d) == amt[0]);
+    st.profile = 4;
+    assert(dmsIntParam(m, st, 0x41504d4f) == 1);  // Mobility_default
+    assert(dmsIntParam(m, st, 0x42425f48) == -1);
     set(e2, {DapEngine::kCmdReset, 1, 0});
     DapEngine e3;
     assert(e3.init(argv[1], state, {fakeRegister, fakeEnable, fakeDisable, fakeSet}, &err));

@@ -38,6 +38,7 @@ struct ProfileState {
 struct Profile {
     int id = 0;
     std::string name;
+    std::string group;  // "default" or "mobility"
     ProfileState defaults;
     ProfileState cur;
 };
@@ -51,6 +52,10 @@ class DaxModel {
     bool getParameter(int profile, int id, Values* out) const;
     void resetProfile(int profile);
     bool hasProfile(int profile) const { return mProfiles.count(profile) != 0; }
+    const Profile* profile(int id) const {
+        auto it = mProfiles.find(id);
+        return it == mProfiles.end() ? nullptr : &it->second;
+    }
 
     // Param sets for the selected profile: per-device (tuning) and the profile-level set (device 0x40000000).
     // deviceSet() is not const: like the DMS, a device keeps the IEQ bands it last had while ieq-enable is off,

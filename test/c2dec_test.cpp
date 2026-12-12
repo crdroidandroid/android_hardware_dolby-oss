@@ -81,6 +81,10 @@ struct Listener : C2Component::Listener {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Binder thread pool, so oneway callbacks (e.g. DMS onEvent parameter pushes to the decoder) get delivered.
+    if (void* b = dlopen("libbinder_ndk.so", RTLD_NOW)) {
+        if (auto start = (void (*)())dlsym(b, "ABinderProcess_startThreadPool")) start();
+    }
     if (argc != 4 && argc != 5) {
         fprintf(stderr, "usage: %s decoder.so in out.pcm [frame-us]\n", argv[0]);
         return 2;
