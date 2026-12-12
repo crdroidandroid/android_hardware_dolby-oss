@@ -1,0 +1,91 @@
+// The OSS hardware-DAP effect logic, independent of the Android effect API so it can be tested on the host.
+// Replaces nabu libhwdap's DapEffectContext + QdspDriver and the DMS round trip: app commands go into
+// DaxModel, the resulting param sets are cached per device and committed to the ADSP DAP module through
+// libqtigef the way libhwdap does it (docs/qdsp-gef.md).
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <string>
+
+#include "DaxModel.h"
+
+namespace dax {
+
+// gef_set_param_v1 calibration info, layout recovered from libhwdap (QdspDriver::doCommit).
+struct GefCalInfo {
+    uint32_t appType;
+    uint32_t acdbId;
+    uint32_t sampleRate;
+    uint32_t topology;
+    uint32_t calType;
+    uint32_t moduleId;
+    uint32_t paramId;
+    uint8_t persist;
+};
+
+struct GefData {
+    void* data;
+    uint32_t size;
+};
+
+// The subset of libqtigef the effect uses. Function pointers so the host test can fake them.
+struct GefApi {
+    void* (*registerSession)(uint32_t, uint32_t, uint32_t, uint32_t);
+    int (*enableEffect)(void* handle);
+    int (*disableEffect)(void* handle);
+    int (*setParam)(void* handle, GefCalInfo* info, GefData* data);
+};
+
+class DapEngine {
+  public:
+    // Commands of the LunarisDolby protocol (param 5, "CPDP values").
+    static constexpr int32_t kCpdp = 5;
+    static constexpr int32_t kCmdEnable = 0, kCmdSetProfileParam = 0x1000000, kCmdGetProfileParam = 0x1000005,
+                             kCmdProfile = 0xA000000, kCmdReset = 0xC000000;
+    static constexpr uint32_t kDevOff = 0, kDevShared = 0x40000000;
+
+    bool init(const std::string& xmlPath, const GefApi& gef, std::string* err);
+
+    // App side. setCpdp takes {cmd, count, values...}; getCpdp the effect param (5 + cmd or a get key).
+    int setCpdp(const int32_t* v, size_t n);
+    int getCpdp(int32_t param, int32_t* out, size_t maxValues, size_t* nOut);
+
+    void setEnabled(bool fxEnabled);      // EFFECT_CMD_ENABLE / DISABLE
+    void setOutputDevice(uint32_t halDevices);  // EFFECT_CMD_SET_DEVICE (audio_devices_t bits)
+    // GEF device-config event from the audio HAL (gef eventCallback, type 1).
+    void onDeviceConfig(uint32_t halDevices, uint32_t sampleRate, uint32_t acdbId, uint32_t appType);
+
+    void* gefHandle() const { return mHandle; }
+    static uint32_t deviceClass(uint32_t halDevices);  // HAL bits -> libhwdap device class (2/8/0x80/...)
+
+  private:
+    struct Entry {
+        Values v;
+        bool modified = true;
+    };
+    using Cache = std::map<std::string, Entry>;
+
+    std::mutex mLock;
+    DaxModel mModel;
+    GefApi mGef{};
+    void* mHandle = nullptr;
+    std::map<uint32_t, const Tuning*> mTunings;  // device class -> tuning
+    std::map<uint32_t, Cache> mCache;            // device (incl. kDevOff / kDevShared) -> params
+    std::map<uint32_t, uint32_t> mAcdb = {{2, 10011}, {8, 10}, {0x400, 18}, {0x80, 10}, {0x4000, 10}};
+    std::map<uint32_t, uint32_t> mRate;
+    int mProfile = 0;  // shortcut: the DMS restored its last profile from a DB; the app re-applies its own on start
+    bool mDsOn = false, mFxEnabled = false, mActive = false;
+    uint32_t mDevice = 2;
+    bool mDeviceCommitted = false;
+
+    void refresh();  // recompute all sets from the model, mark changes (libhwdap: DMS callback)
+    void update(uint32_t dev, const ParamSet& set);
+    void applyEnabled();
+    void commit(uint32_t dev, bool changedOnly);
+    void doCommit(Cache& c, bool changedOnly);
+    GefCalInfo calInfo() const;
+};
+
+}  // namespace dax

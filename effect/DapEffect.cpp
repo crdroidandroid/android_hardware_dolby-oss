@@ -1,0 +1,214 @@
+// Android audio effect glue for the OSS hardware DAP: same UUID and descriptor as nabu libhwdap, so
+// LunarisDolby and audio_effects.xml need no change beyond the library path. All logic is in DapEngine.
+#define LOG_TAG "DaxOssEffect"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <string.h>
+
+#include <hardware/audio_effect.h>
+#include <log/log.h>
+
+#include "../core/DapEngine.h"
+
+#ifndef __arm__
+#error "libqtigef and the audio HAL on raphael are 32-bit; the GEF callback below relies on the ARM32 ABI"
+#endif
+
+namespace {
+
+constexpr const char* kXmlPath = "/vendor/etc/dolby/dax-default.xml";
+
+const effect_descriptor_t kDescriptor = {
+    {0x46d279d9, 0x9be7, 0x453d, 0x9d7c, {0xef, 0x93, 0x7f, 0x67, 0x55, 0x87}},  // Dolby DAP type
+    {0x9d4921da, 0x8225, 0x4f29, 0xaefa, {0x39, 0x53, 0x7a, 0x04, 0xbc, 0xaa}},  // libhwdap uuid
+    EFFECT_CONTROL_API_VERSION,
+    0x460288,  // libhwdap's flags: insert first, volume/device/mode ind, HW tunnel, offload supported
+    0,
+    0,
+    "DAP (OSS)",
+    "raphael-6-12",
+};
+
+dax::DapEngine* gEngine;
+pthread_once_t gOnce = PTHREAD_ONCE_INIT;
+
+// libqtigef event callback. Declared with plain words so every argument lands where libhwdap's
+// eventCallback reads it (r0-r3 then stack, ARM32): type 1 = device config.
+void gefEvent(void*, int type, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t device,
+              uint32_t channelMask, uint32_t sampleRate, uint32_t acdbId, uint32_t appType, uint32_t data) {
+    if (type != 1 || !gEngine) return;
+    ALOGD("device 0x%08x rate %u mask 0x%x acdb %u app 0x%x data %u", device, sampleRate, channelMask, acdbId,
+          appType, data);
+    gEngine->onDeviceConfig(device, sampleRate, acdbId, appType);
+}
+
+void initEngine() {
+    void* lib = dlopen("libqtigef.so", RTLD_NOW);
+    if (!lib) {
+        ALOGE("dlopen libqtigef.so: %s", dlerror());
+        return;
+    }
+    dax::GefApi gef;
+    gef.registerSession = reinterpret_cast<decltype(gef.registerSession)>(dlsym(lib, "gef_register_session"));
+    gef.enableEffect = reinterpret_cast<decltype(gef.enableEffect)>(dlsym(lib, "gef_enable_effect"));
+    gef.disableEffect = reinterpret_cast<decltype(gef.disableEffect)>(dlsym(lib, "gef_disable_effect"));
+    gef.setParam = reinterpret_cast<decltype(gef.setParam)>(dlsym(lib, "gef_set_param_v1"));
+    auto registerCallback =
+            reinterpret_cast<int (*)(void*, decltype(&gefEvent), void*)>(dlsym(lib, "gef_register_callback"));
+    if (!gef.registerSession || !gef.enableEffect || !gef.disableEffect || !gef.setParam || !registerCallback) {
+        ALOGE("libqtigef: missing symbols");
+        return;
+    }
+    auto* e = new dax::DapEngine;
+    std::string err;
+    if (!e->init(kXmlPath, gef, &err)) {
+        ALOGE("init: %s", err.c_str());
+        delete e;
+        return;
+    }
+    gEngine = e;
+    registerCallback(e->gefHandle(), gefEvent, nullptr);
+}
+
+struct Context {
+    const effect_interface_s* itfe;
+    effect_config_t config;
+};
+
+size_t sampleBytes(uint32_t format) {
+    switch (format) {
+        case AUDIO_FORMAT_PCM_16_BIT: return 2;
+        case AUDIO_FORMAT_PCM_8_24_BIT:
+        case AUDIO_FORMAT_PCM_32_BIT:
+        case AUDIO_FORMAT_PCM_FLOAT: return 4;
+        case AUDIO_FORMAT_PCM_24_BIT_PACKED: return 3;
+    }
+    return 0;
+}
+
+int fxProcess(effect_handle_t self, audio_buffer_t* in, audio_buffer_t* out) {
+    auto* ctx = reinterpret_cast<Context*>(self);
+    // The DSP does the processing; the CPU path only passes audio through (like libhwdap).
+    if (in && out && in->raw != out->raw) {
+        const buffer_config_t& c = ctx->config.outputCfg;
+        size_t n = in->frameCount * audio_channel_count_from_out_mask(static_cast<audio_channel_mask_t>(c.channels));
+        if (c.accessMode == EFFECT_BUFFER_ACCESS_ACCUMULATE && c.format == AUDIO_FORMAT_PCM_FLOAT) {
+            for (size_t i = 0; i < n; i++) out->f32[i] += in->f32[i];
+        } else if (c.accessMode == EFFECT_BUFFER_ACCESS_ACCUMULATE && c.format == AUDIO_FORMAT_PCM_16_BIT) {
+            for (size_t i = 0; i < n; i++) {
+                int32_t s = out->s16[i] + in->s16[i];
+                out->s16[i] = s > 32767 ? 32767 : s < -32768 ? -32768 : s;
+            }
+        } else {
+            memcpy(out->raw, in->raw, n * sampleBytes(c.format));
+        }
+    }
+    return 0;
+}
+
+int reply(void* pReplyData, uint32_t* replySize, int status) {
+    if (pReplyData && replySize && *replySize >= sizeof(int)) {
+        *static_cast<int*>(pReplyData) = status;
+        *replySize = sizeof(int);
+    }
+    return 0;
+}
+
+int fxCommand(effect_handle_t self, uint32_t cmd, uint32_t cmdSize, void* pCmdData, uint32_t* replySize,
+              void* pReplyData) {
+    auto* ctx = reinterpret_cast<Context*>(self);
+    switch (cmd) {
+        case EFFECT_CMD_INIT:
+        case EFFECT_CMD_RESET:
+        case EFFECT_CMD_SET_VOLUME:
+        case EFFECT_CMD_SET_AUDIO_MODE:
+        case EFFECT_CMD_OFFLOAD:
+            return reply(pReplyData, replySize, 0);
+        case EFFECT_CMD_SET_CONFIG:
+            if (!pCmdData || cmdSize < sizeof(effect_config_t)) return -EINVAL;
+            ctx->config = *static_cast<effect_config_t*>(pCmdData);
+            return reply(pReplyData, replySize, 0);
+        case EFFECT_CMD_GET_CONFIG:
+            if (!pReplyData || !replySize || *replySize < sizeof(effect_config_t)) return -EINVAL;
+            *static_cast<effect_config_t*>(pReplyData) = ctx->config;
+            return 0;
+        case EFFECT_CMD_ENABLE:
+        case EFFECT_CMD_DISABLE:
+            if (!gEngine) return -ENODEV;
+            gEngine->setEnabled(cmd == EFFECT_CMD_ENABLE);
+            return reply(pReplyData, replySize, 0);
+        case EFFECT_CMD_SET_DEVICE:
+            if (!pCmdData || cmdSize < sizeof(uint32_t)) return -EINVAL;
+            if (gEngine) gEngine->setOutputDevice(*static_cast<uint32_t*>(pCmdData));
+            return 0;
+        case EFFECT_CMD_SET_PARAM: {
+            auto* p = static_cast<effect_param_t*>(pCmdData);
+            if (!p || cmdSize < sizeof(effect_param_t) + sizeof(int32_t) || p->psize != sizeof(int32_t) ||
+                cmdSize < sizeof(effect_param_t) + sizeof(int32_t) + p->vsize)
+                return -EINVAL;
+            if (!gEngine) return reply(pReplyData, replySize, -ENODEV);
+            int32_t param = *reinterpret_cast<int32_t*>(p->data);
+            if (param != dax::DapEngine::kCpdp) return reply(pReplyData, replySize, -EINVAL);
+            auto* v = reinterpret_cast<int32_t*>(p->data + sizeof(int32_t));
+            return reply(pReplyData, replySize, gEngine->setCpdp(v, p->vsize / sizeof(int32_t)));
+        }
+        case EFFECT_CMD_GET_PARAM: {
+            auto* p = static_cast<effect_param_t*>(pCmdData);
+            auto* r = static_cast<effect_param_t*>(pReplyData);
+            if (!p || !r || !replySize || cmdSize < sizeof(effect_param_t) + sizeof(int32_t) ||
+                p->psize != sizeof(int32_t) || *replySize < sizeof(effect_param_t) + sizeof(int32_t))
+                return -EINVAL;
+            memcpy(r, p, sizeof(effect_param_t) + sizeof(int32_t));
+            size_t room = (*replySize - sizeof(effect_param_t) - sizeof(int32_t)) / sizeof(int32_t);
+            size_t n = 0;
+            r->status = gEngine ? gEngine->getCpdp(*reinterpret_cast<int32_t*>(p->data),
+                                                   reinterpret_cast<int32_t*>(r->data + sizeof(int32_t)), room, &n)
+                                : -ENODEV;
+            r->vsize = r->status ? 0 : n * sizeof(int32_t);
+            *replySize = sizeof(effect_param_t) + sizeof(int32_t) + r->vsize;
+            return 0;
+        }
+    }
+    return -EINVAL;
+}
+
+int fxGetDescriptor(effect_handle_t, effect_descriptor_t* d) {
+    if (!d) return -EINVAL;
+    *d = kDescriptor;
+    return 0;
+}
+
+const effect_interface_s kInterface = {fxProcess, fxCommand, fxGetDescriptor, nullptr};
+
+int libCreate(const effect_uuid_t* uuid, int32_t, int32_t, effect_handle_t* handle) {
+    if (!uuid || !handle || memcmp(uuid, &kDescriptor.uuid, sizeof(*uuid))) return -EINVAL;
+    pthread_once(&gOnce, initEngine);
+    auto* ctx = new Context{&kInterface, {}};
+    *handle = reinterpret_cast<effect_handle_t>(ctx);
+    return 0;
+}
+
+int libRelease(effect_handle_t handle) {
+    delete reinterpret_cast<Context*>(handle);
+    return 0;
+}
+
+int libGetDescriptor(const effect_uuid_t* uuid, effect_descriptor_t* d) {
+    if (!uuid || !d || memcmp(uuid, &kDescriptor.uuid, sizeof(*uuid))) return -EINVAL;
+    *d = kDescriptor;
+    return 0;
+}
+
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) audio_effect_library_t AUDIO_EFFECT_LIBRARY_INFO_SYM = {
+    .tag = AUDIO_EFFECT_LIBRARY_TAG,
+    .version = EFFECT_LIBRARY_API_VERSION,
+    .name = "DAP (OSS)",
+    .implementor = "raphael-6-12",
+    .create_effect = libCreate,
+    .release_effect = libRelease,
+    .get_descriptor = libGetDescriptor,
+};

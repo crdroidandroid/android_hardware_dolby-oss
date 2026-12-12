@@ -1,0 +1,19 @@
+// OSS hardware DAP effect: drop-in for nabu libhwdap + the Dolby DMS (see README.md).
+cc_library_shared {
+    name: "libdaxoss",
+    vendor: true,
+    relative_install_path: "soundfx",
+    compile_multilib: "32", // the raphael audio HAL and libqtigef are 32-bit
+    srcs: [
+        "core/DapEngine.cpp",
+        "core/DaxModel.cpp",
+        "core/DaxXml.cpp",
+        "effect/DapEffect.cpp",
+    ],
+    shared_libs: [
+        "libexpat",
+        "liblog",
+    ],
+    header_libs: ["libhardware_headers"],
+    cflags: ["-Wall", "-Werror", "-fvisibility=hidden"],
+}
