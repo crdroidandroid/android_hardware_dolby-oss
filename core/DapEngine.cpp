@@ -125,12 +125,18 @@ void DapEngine::doCommit(Cache& c, bool changedOnly) {
         e.modified = false;
         auto id = kDspIds.find(k);
         if (id == kDspIds.end() || e.v.empty()) continue;
+#ifdef __ANDROID__
+        std::string vals;  // same line format as libhwdap's doCommit, so captures of both can be diffed
+        for (int32_t x : e.v) vals += (vals.empty() ? "" : ",") + std::to_string(x);
+        ALOGD("doCommit() committing modified=1 %s = #%zu[%s]", k.c_str(), e.v.size(), vals.c_str());
+#endif
         buf.insert(buf.end(), {kDapModule, 0, id->second, uint32_t(e.v.size() * 4)});
         buf.insert(buf.end(), e.v.begin(), e.v.end());
         n++;
     }
     if (!n) return;
     GefCalInfo ci = calInfo();
+    ALOGD("doCommit() with ACDB device id %u, sample rate %u, device 0x%08x", ci.acdbId, ci.sampleRate, mDevice);
     GefData d{buf.data(), uint32_t(buf.size() * 4)};
     int r = mGef.setParam(mHandle, &ci, &d);
     ci.appType = 0x11134;

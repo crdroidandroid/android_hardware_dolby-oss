@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <hardware/audio_effect.h>
 #include <log/log.h>
@@ -18,7 +19,8 @@
 
 namespace {
 
-constexpr const char* kXmlPath = "/vendor/etc/dolby/dax-default.xml";
+// ROM path first; the second is where the hw_dolby KSU test module puts the tuning.
+constexpr const char* kXmlPaths[] = {"/vendor/etc/dolby/dax-default.xml", "/data/vendor/dolby/daxdefault.xml"};
 
 const effect_descriptor_t kDescriptor = {
     {0x46d279d9, 0x9be7, 0x453d, 0x9d7c, {0xef, 0x93, 0x7f, 0x67, 0x55, 0x87}},  // Dolby DAP type
@@ -63,8 +65,9 @@ void initEngine() {
     }
     auto* e = new dax::DapEngine;
     std::string err;
-    if (!e->init(kXmlPath, gef, &err)) {
-        ALOGE("init: %s", err.c_str());
+    const char* xml = kXmlPaths[access(kXmlPaths[0], R_OK) == 0 ? 0 : 1];
+    if (!e->init(xml, gef, &err)) {
+        ALOGE("init (%s): %s", xml, err.c_str());
         delete e;
         return;
     }
