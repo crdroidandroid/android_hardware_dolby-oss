@@ -3,7 +3,6 @@ cc_library_shared {
     name: "libdaxoss",
     vendor: true,
     relative_install_path: "soundfx",
-    compile_multilib: "32", // the raphael audio HAL and libqtigef are 32-bit
     srcs: [
         "core/DapEngine.cpp",
         "core/DaxModel.cpp",
