@@ -41,3 +41,29 @@ cc_binary {
     ],
     cflags: ["-Wall", "-Werror", "-DBINDER_STABILITY_SUPPORT"],
 }
+
+// OSS libdeccfg for the Sony Dolby C2 decoders (deccfg/DecConfig.h): replaces Dolby's libdeccfg and,
+// with it, libdapparamstorage and vendor.dolby.hardware.dms@2.0. Installed as libdeccfg.so, the
+// name in the decoders' NEEDED; hardware/dolby leaves its prebuilt out when this one is used.
+cc_library_shared {
+    name: "libdeccfg-oss",
+    stem: "libdeccfg",
+    vendor: true,
+    srcs: ["deccfg/DecConfig.cpp"],
+    shared_libs: [
+        "liblog",
+        "libutils",
+    ],
+    header_libs: ["libhardware_headers"],
+    cflags: ["-Wall", "-Werror"],
+}
+
+// On the phone: diff its output against Dolby's libdeccfg (see the file).
+cc_binary {
+    name: "deccfg_parity",
+    vendor: true,
+    srcs: ["test/deccfg_parity.cpp"],
+    shared_libs: ["libdeccfg-oss", "libutils"],
+    header_libs: ["libhardware_headers"],
+    cflags: ["-Wall", "-Werror"],
+}

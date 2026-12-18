@@ -6,6 +6,10 @@ Open-source replacement for the Android side of the Dolby DAX stack on raphael (
   `libdapparamstorage` and the AHandler shim.
 - The ADSP DAP module, the tuning file `/vendor/etc/dolby/dax-default.xml` and raphael's `libqtigef`
   stay as they are.
+- `libdeccfg.so` (module `libdeccfg-oss`) replaces Dolby's `libdeccfg`, the decoder config library of the
+  Sony C2 decoders, and with it `libdapparamstorage` and `vendor.dolby.hardware.dms@2.0`. It has the same
+  ABI (the decoders subclass `DecDynamicConfig`) and no DMS client. hardware/dolby leaves its prebuilt out
+  with `TARGET_DOLBY_OSS_DECCFG := true`.
 
 Same effect UUID (`9d4921da-8225-4f29-aefa-39537a04bcaa`) and app protocol as libhwdap, so LunarisDolby
 works unchanged. In `audio_effects.xml`, point the `dap` library at `libdaxoss.so`.
@@ -15,6 +19,11 @@ works unchanged. In `audio_effects.xml`, point the `dap` library at `libdaxoss.s
 - `core/DapEngine`: app commands, per-device caches, commits through libqtigef (the libhwdap logic).
 - `effect/DapEffect.cpp`: Android effect API glue.
 - `docs/qdsp-gef.md`: the recovered GEF protocol and DSP param ids.
+
+## Tests (phone)
+`deccfg_parity` prints every libdeccfg result for a fixed set of calls; run it once with Dolby's library
+and once with ours and diff (commands in `test/deccfg_parity.cpp`). The profile tables in
+`deccfg/DecProfiles.inc` come from Dolby's library through `tools/gen_deccfg_profiles.py`.
 
 ## Tests (host)
     make
