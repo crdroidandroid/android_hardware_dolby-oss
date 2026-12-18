@@ -241,6 +241,20 @@ int main(int argc, char** argv) {
         assert(split(0x11134).second == 0 && split(0x11130).second == 0);
         remove(state);
     }
+    // Events the engine otherwise ignores (HAL profile request, rate < 32 kHz) still mark their stream open.
+    for (auto [rate, data] : {std::make_pair(48000u, 3u), std::make_pair(16000u, 0u)}) {
+        DapEngine e6;
+        assert(e6.init(argv[1], state, {fakeRegister, fakeEnable, fakeDisable, fakeSet, fakeStore}, &err));
+        e6.setEnabled(true);
+        e6.onDeviceConfig(0x2, rate, 10011, 0x11130, data);
+        e6.onDeviceConfig(0x2, 48000, 10011, 0x11134, 0);
+        calls.clear();
+        set(e6, {DapEngine::kCmdSetProfileParam, 2, 0, 103, 1});
+        int store = 0;
+        for (auto& c : calls) store += c.store;
+        assert(!calls.empty() && store == 0);
+        remove(state);
+    }
 
     printf("engine_test OK (device set %zu params)\n", full);
     return 0;

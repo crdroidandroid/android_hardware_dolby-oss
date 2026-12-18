@@ -257,7 +257,12 @@ void DapEngine::setOutputDevice(uint32_t halDevices) {
 
 void DapEngine::onDeviceConfig(uint32_t halDevices, uint32_t sampleRate, uint32_t acdbId, uint32_t appType,
                                uint32_t data) {
-    if ((appType | 4) != 0x11134 || (halDevices & 0x401) || sampleRate < 32000) return;
+    if ((appType | 4) != 0x11134 || (halDevices & 0x401)) return;
+    {  // any event means a stream of this app type is open, even the ones the checks below skip
+        std::lock_guard<std::mutex> l(mLock);
+        mLiveApps[deviceClass(halDevices)].insert(appType);
+    }
+    if (sampleRate < 32000) return;
     if (data > 0) {  // libhwdap: a HAL profile request only selects the profile, no device update
         int32_t cmd[] = {kCmdProfile, 1, halProfile(data)};
         setCpdp(cmd, 3);
@@ -266,7 +271,6 @@ void DapEngine::onDeviceConfig(uint32_t halDevices, uint32_t sampleRate, uint32_
     {
         std::lock_guard<std::mutex> l(mLock);
         uint32_t dev = deviceClass(halDevices);
-        mLiveApps[dev].insert(appType);
         if (mAcdb[dev] != acdbId && (halDevices & 0x2) && dev != 2 && mAcdb[2] == acdbId) {
             // libhwdap: speaker + other route; the speaker's ACDB id is not the other device's calibration
             ALOGD("Ignore ACDB id %u for combo device 0x%x", acdbId, halDevices);
