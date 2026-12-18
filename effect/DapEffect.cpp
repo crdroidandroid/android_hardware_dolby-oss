@@ -14,8 +14,8 @@
 
 #include "../core/DapEngine.h"
 
-#ifndef __arm__
-#error "libqtigef and the audio HAL on raphael are 32-bit; the GEF callback below relies on the ARM32 ABI"
+#if !defined(__arm__) && !defined(__aarch64__)
+#error "the GEF callback below is written for the ARM32 and AArch64 libqtigef ABIs"
 #endif
 
 namespace {
@@ -37,11 +37,20 @@ const effect_descriptor_t kDescriptor = {
 dax::DapEngine* gEngine;
 pthread_once_t gOnce = PTHREAD_ONCE_INIT;
 
-// libqtigef event callback. Declared with plain words so every argument lands where libhwdap's
-// eventCallback reads it (r0-r3 then stack, ARM32): type 1 = device config.
+// libqtigef event callback: type 1 = device config. ARM32: plain words so every argument lands where libhwdap's
+// eventCallback reads it (r0-r3 then stack). AArch64: the event comes by pointer; offsets from nabu lib64
+// libhwdap (QdspDriver::init callback, 0xd084).
+#ifdef __aarch64__
+void gefEvent(void*, int type, const uint8_t* ev) {
+    if (type != 1 || !gEngine || !ev) return;
+    auto w = [ev](int off) { uint32_t v; memcpy(&v, ev + off, sizeof(v)); return v; };
+    uint32_t device = w(0x14), channelMask = w(0x18), sampleRate = w(0x1c), acdbId = w(0x20), appType = w(0x24),
+             data = w(0x28);
+#else
 void gefEvent(void*, int type, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t device,
               uint32_t channelMask, uint32_t sampleRate, uint32_t acdbId, uint32_t appType, uint32_t data) {
     if (type != 1 || !gEngine) return;
+#endif
     ALOGD("device 0x%08x rate %u mask 0x%x acdb %u app 0x%x data %u", device, sampleRate, channelMask, acdbId,
           appType, data);
     gEngine->onDeviceConfig(device, sampleRate, acdbId, appType, data);
