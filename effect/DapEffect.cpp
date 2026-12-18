@@ -44,8 +44,11 @@ pthread_once_t gOnce = PTHREAD_ONCE_INIT;
 void gefEvent(void*, int type, const uint8_t* ev) {
     if (type != 1 || !gEngine || !ev) return;
     auto w = [ev](int off) { uint32_t v; memcpy(&v, ev + off, sizeof(v)); return v; };
+    // 0x28 ("data") is libqtigef's 6th argument, which the CAF HAL never passes (5-argument call): it holds
+    // whatever x6 had, and the sm8150 HAL tail-calls through x6, so it is the callback's own address and
+    // never 0. Read as a HAL profile request it reset the profile and skipped every device update.
     uint32_t device = w(0x14), channelMask = w(0x18), sampleRate = w(0x1c), acdbId = w(0x20), appType = w(0x24),
-             data = w(0x28);
+             data = 0;
 #else
 void gefEvent(void*, int type, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t device,
               uint32_t channelMask, uint32_t sampleRate, uint32_t acdbId, uint32_t appType, uint32_t data) {

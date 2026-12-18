@@ -31,9 +31,15 @@ struct GefData {
     uint32_t size;
 };
 
+// effect_uuid_t as 4 words, passed by value: ARM32 puts it in r0-r3, AArch64 in x0-x1 (libqtigef stores it at
+// session +0x10 and sends it to the other sessions' callbacks).
+struct GefUuid {
+    uint32_t w[4];
+};
+
 // The subset of libqtigef the effect uses. Function pointers so the host test can fake them.
 struct GefApi {
-    void* (*registerSession)(uint32_t, uint32_t, uint32_t, uint32_t);
+    void* (*registerSession)(GefUuid);
     int (*enableEffect)(void* handle);
     int (*disableEffect)(void* handle);
     int (*setParam)(void* handle, GefCalInfo* info, GefData* data);

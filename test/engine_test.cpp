@@ -18,7 +18,9 @@ struct Call {
 static std::vector<Call> calls;
 static int enables, disables;
 
-static void* fakeRegister(uint32_t a, uint32_t, uint32_t, uint32_t) { return a == 0x9d4921da ? &calls : nullptr; }
+static void* fakeRegister(GefUuid u) {
+    return u.w[0] == 0x9d4921da && u.w[3] == 0xaabc047a ? &calls : nullptr;
+}
 static int fakeEnable(void*) { return enables++, 0; }
 static int fakeDisable(void*) { return disables++, 0; }
 static int fakeSet(void*, GefCalInfo* ci, GefData* d) {

@@ -101,7 +101,7 @@ bool DapEngine::init(const std::string& xmlPath, const std::string& statePath, c
     mChannels = st.channels;
     if (!selectTunings(err)) return false;
     mGef = gef;
-    mHandle = mGef.registerSession(0x9d4921da, 0x4f298225, 0x5339aefa, 0xaabc047a);
+    mHandle = mGef.registerSession({{0x9d4921da, 0x4f298225, 0x5339aefa, 0xaabc047a}});
     if (!mHandle) {
         *err = "gef_register_session failed";
         return false;
