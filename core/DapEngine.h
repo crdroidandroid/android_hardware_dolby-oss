@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 
 #include "DaxModel.h"
@@ -36,6 +37,8 @@ struct GefApi {
     int (*enableEffect)(void* handle);
     int (*disableEffect)(void* handle);
     int (*setParam)(void* handle, GefCalInfo* info, GefData* data);
+    // gef_store_cacheparam_v1: the ACDB store half of setParam without the live send (optional).
+    int (*storeParam)(void* handle, GefCalInfo* info, GefData* data) = nullptr;
 };
 
 class DapEngine {
@@ -89,6 +92,8 @@ class DapEngine {
     std::map<uint32_t, Cache> mCache;            // device (incl. kDevOff / kDevShared) -> params
     std::map<uint32_t, uint32_t> mAcdb = {{2, 10011}, {8, 10}, {0x400, 18}, {0x80, 10}, {0x4000, 10}};
     std::map<uint32_t, uint32_t> mRate;
+    // App types the HAL reported active on a device since it became the output (GEF device events).
+    std::map<uint32_t, std::set<uint32_t>> mLiveApps;
     int mProfile = 0;
     std::string mStatePath;
     std::map<std::pair<int, int>, Values> mUserSets;  // (profile, id) -> values set by the app since its reset

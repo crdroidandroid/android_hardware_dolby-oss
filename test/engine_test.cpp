@@ -13,6 +13,7 @@ using namespace dax;
 struct Call {
     GefCalInfo ci;
     std::map<uint32_t, std::vector<int32_t>> params;  // dsp id -> values
+    bool store = false;                                // gef_store_cacheparam_v1 (no live send)
 };
 static std::vector<Call> calls;
 static int enables, disables;
@@ -30,6 +31,12 @@ static int fakeSet(void*, GefCalInfo* ci, GefData* d) {
         off += 4 + n;
     }
     calls.push_back(c);
+    return 0;
+}
+
+static int fakeStore(void* h, GefCalInfo* ci, GefData* d) {
+    fakeSet(h, ci, d);
+    calls.back().store = true;
     return 0;
 }
 
@@ -101,6 +108,18 @@ int main(int argc, char** argv) {
     assert(e.setTuningDevice(0, "speaker_portrait") == 0 && e.tuningDevice(0) == "speaker_portrait");
     e.setOutputDevice(0x2);  // the speaker set now comes from the portrait tuning: full commit
     assert(calls.size() == 4 && calls[2].ci.acdbId == 10011);
+    {
+        // dom on the speaker: libhwdap's mono override {0, 1} when the speaker tuning is mono, else the portrait
+        // template {0, 2, 0x4000, 0x4000} (setParam 0xb3aa); which one depends on the XML's mono_device.
+        DaxModel tm;
+        assert(tm.load(argv[1], &err));
+        bool mono = tm.tuningForDevice("internal_speaker", "speaker_portrait")->mono;
+        const std::vector<int32_t>* dom = nullptr;
+        for (auto& c : calls)
+            if (c.params.count(0x108de)) dom = &c.params.at(0x108de);
+        assert(dom && dom->size() == 18 && (*dom)[0] == 0);
+        assert(mono ? (*dom)[1] == 1 && (*dom)[2] == 16384 && (*dom)[3] == 0 : (*dom)[1] == 2 && (*dom)[3] == 0x4000);
+    }
     e.setOutputDevice(0x8);
     assert(e.profileName(2) == "Music" && e.profileName(99).empty());
     assert(e.ieqPresetName(2) == "balanced" && e.ieqPresetName(0).empty());
@@ -136,7 +155,8 @@ int main(int argc, char** argv) {
     assert(st.tuning.at("internal_speaker") == "speaker_portrait");
     DaxModel m = applyState(base, st);
     assert(dmsIntParam(m, st, 0x4441504f /* OPAD */) == 1 && dmsIntParam(m, st, 0x41444556 /* VEDA */) == 8);
-    assert(dmsIntParam(m, st, 0x53504b4d /* MKPS */) == 0 && dmsIntParam(m, st, 0x41504d4f /* OMPA */) == 0);
+    assert(dmsIntParam(m, st, 0x53504b4d /* MKPS */) == m.tuningForDevice("internal_speaker", "speaker_portrait")->mono);
+    assert(dmsIntParam(m, st, 0x41504d4f /* OMPA */) == 0);
     assert(dmsIntParam(m, st, 0x4445414d /* MAED */) == 0);  // profile 2 DE off
     st.profile = 0;  // DE on in profile 0 (set above): the amount
     Values amt;
@@ -155,7 +175,72 @@ int main(int argc, char** argv) {
     DapEngine e3;
     assert(e3.init(argv[1], state, {fakeRegister, fakeEnable, fakeDisable, fakeSet}, &err));
     assert(e3.getCpdp(0x1000005 + (105 << 16), out, 4, &n) == 0 && out[0] == 0);  // reset forgets it
+
+    // IEQ preset 0 = off (blob DMS on the phone, 2026-12-18, profile 2 speaker: XML ieq-enable false, ieq_preset 2):
+    // default get 104 = 0; set 104 2 turns IEQ on; reset -> 0 again; set 104 2 is a change again; a repeat is not.
+    const int32_t ieqGet = 0x1000005 + (104 << 16) + (2 << 8);
+    auto ieqOn = [] {  // speaker ieon in the last calls: 1, 0, or -1 when not committed
+        int on = -1;
+        for (auto& c : calls)
+            if (c.ci.acdbId == 10011 && c.params.count(0x10743)) on = c.params.at(0x10743)[0];
+        return on;
+    };
+    set(e3, {DapEngine::kCmdReset, 1, 2});
+    assert(e3.getCpdp(ieqGet, out, 4, &n) == 0 && out[0] == 0);
+    set(e3, {DapEngine::kCmdProfile, 1, 2});
+    e3.setEnabled(true);
+    e3.setOutputDevice(0x2);
+    set(e3, {DapEngine::kCmdEnable, 1, 1});
+    calls.clear();
+    set(e3, {DapEngine::kCmdSetProfileParam, 2, 2, 104, 2});
+    assert(ieqOn() == 1 && e3.getCpdp(ieqGet, out, 4, &n) == 0 && out[0] == 2);
+    calls.clear();
+    set(e3, {DapEngine::kCmdReset, 1, 2});
+    assert(ieqOn() == 0 && e3.getCpdp(ieqGet, out, 4, &n) == 0 && out[0] == 0);
+    calls.clear();
+    set(e3, {DapEngine::kCmdSetProfileParam, 2, 2, 104, 2});
+    assert(ieqOn() == 1);
+    calls.clear();
+    set(e3, {DapEngine::kCmdSetProfileParam, 2, 2, 104, 2});
+    assert(ieqOn() == -1);
+    {
+        // the OSS DMS (applyState on the XML defaults) reports the same speaker preset 0
+        Values sp;
+        assert(applyState(base, DaxState{}).getParameter(2, 104, &sp) && sp[0] == 0);
+    }
     remove(state);
+
+    // App types without an open stream get the ACDB store only (no live send, no ACDB-LOADER -100 per commit).
+    {
+        DapEngine e5;
+        assert(e5.init(argv[1], state, {fakeRegister, fakeEnable, fakeDisable, fakeSet, fakeStore}, &err));
+        e5.setEnabled(true);
+        auto split = [](uint32_t app) {  // (live sends, stores) of the last calls for an app type
+            int live = 0, store = 0;
+            for (auto& c : calls)
+                if (c.ci.appType == app) (c.store ? store : live)++;
+            return std::make_pair(live, store);
+        };
+        calls.clear();
+        set(e5, {DapEngine::kCmdEnable, 1, 1});  // DS on, speaker, no HAL event yet: both app types live
+        assert(split(0x11130).first > 0 && split(0x11130).second == 0 && split(0x11134).second == 0);
+        calls.clear();
+        e5.onDeviceConfig(0x2, 48000, 10011, 0x11134, 0);  // 24-bit deep buffer opened on the speaker
+        set(e5, {DapEngine::kCmdSetProfileParam, 2, 0, 103, 1});
+        assert(split(0x11134).first > 0 && split(0x11134).second == 0);
+        assert(split(0x11130).first == 0 && split(0x11130).second > 0);
+        calls.clear();
+        e5.onDeviceConfig(0x2, 48000, 10011, 0x11130, 0);  // 16-bit stream too: both live
+        set(e5, {DapEngine::kCmdSetProfileParam, 2, 0, 103, 0});
+        assert(split(0x11130).second == 0 && split(0x11134).second == 0 && split(0x11130).first > 0);
+        calls.clear();
+        e5.setOutputDevice(0x8);  // new device: nothing reported there yet -> both live
+        assert(split(0x11130).first > 0 && split(0x11130).second == 0);
+        calls.clear();
+        e5.setOutputDevice(0x2);  // back: the speaker's old streams were rerouted or closed
+        assert(split(0x11134).second == 0 && split(0x11130).second == 0);
+        remove(state);
+    }
 
     printf("engine_test OK (device set %zu params)\n", full);
     return 0;

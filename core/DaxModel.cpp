@@ -179,6 +179,11 @@ bool DaxModel::load(const std::string& xmlPath, std::string* err) {
                         }
                         readElement(*ee, s.endpoint[ep]);
                     }
+                    // The DMS keeps "IEQ off" as preset 0: an endpoint whose XML has ieq-enable false starts (and
+                    // resets) at preset 0, not at its include's preset. Blob DMS on the phone, 2026-12-18:
+                    // speaker (ieq-enable false, ieq_preset 2): set 104 2 -> reset -> get 104 = 0.
+                    auto en = s.endpoint[ep].find("ieq-enable");
+                    if (en != s.endpoint[ep].end() && !en->second.empty() && en->second[0] == 0) s.ieqPreset[ep] = 0;
                 }
             mProfiles[p.id] = p;
         } else if (n.name == "tuning") {

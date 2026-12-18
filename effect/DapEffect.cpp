@@ -58,6 +58,7 @@ void initEngine() {
     gef.enableEffect = reinterpret_cast<decltype(gef.enableEffect)>(dlsym(lib, "gef_enable_effect"));
     gef.disableEffect = reinterpret_cast<decltype(gef.disableEffect)>(dlsym(lib, "gef_disable_effect"));
     gef.setParam = reinterpret_cast<decltype(gef.setParam)>(dlsym(lib, "gef_set_param_v1"));
+    gef.storeParam = reinterpret_cast<decltype(gef.storeParam)>(dlsym(lib, "gef_store_cacheparam_v1"));
     auto registerCallback =
             reinterpret_cast<int (*)(void*, decltype(&gefEvent), void*)>(dlsym(lib, "gef_register_callback"));
     if (!gef.registerSession || !gef.enableEffect || !gef.disableEffect || !gef.setParam || !registerCallback) {

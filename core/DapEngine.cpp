@@ -59,11 +59,15 @@ int halProfile(uint32_t data) {
 
 // The DMS dom ([virtualizer, endpoint, orientation, per-layout mix matrices]) becomes the DSP's 18-word
 // processing-mode struct: libhwdap QdspDriver::setParam, template at 0x17e70.
-Values domToDsp(uint32_t dev, const Values& dom) {
+// monoSpeaker: libhwdap QdspDriver +0x90, set through EffectQdspDap::setMonoSpeaker from the DMS SPKM answer
+// (the selected internal_speaker tuning's mono_device). raphael has one loudspeaker and its tunings say so.
+Values domToDsp(uint32_t dev, const Values& dom, bool monoSpeaker) {
     Values d = {1, 2, 16384, 0, 0, 16384, 11583, 11583, 8192, 8192, 16384, 0, 0, 16384, 16384, 0, 0, 16384};
     if (dom[0] != 0) d[0] = dom[1] == 1 ? 8 : dom[1] == 0 ? 10 : 1;  // headphone / speaker virtualizer
-    // shortcut: libhwdap's mono-speaker override ({0, 1}) is left out: raphael has stereo speakers
-    if (dev == 0x2 && dom.size() > 2 && dom[2] == 0) {
+    if (dev == 0x2 && monoSpeaker) {
+        d[0] = 0;
+        d[1] = 1;
+    } else if (dev == 0x2 && dom.size() > 2 && dom[2] == 0) {
         d[0] = 0;
         d[1] = 2;
         d[2] = d[3] = 0x4000;
@@ -131,7 +135,8 @@ void DapEngine::update(uint32_t dev, const ParamSet& in) {
             ALOGE("dom too short with virtualizer on, dropped");  // libhwdap rejects it the same way
             set.erase(dom);
         } else {
-            dom->second = domToDsp(dev, dom->second);
+            auto spk = mTunings.find(0x2);
+            dom->second = domToDsp(dev, dom->second, spk != mTunings.end() && spk->second && spk->second->mono);
         }
     }
     Cache& c = mCache[dev];
@@ -193,9 +198,18 @@ void DapEngine::doCommit(Cache& c, bool changedOnly) {
     GefCalInfo ci = calInfo();
     ALOGD("doCommit() with ACDB device id %u, sample rate %u, device 0x%08x", ci.acdbId, ci.sampleRate, mDevice);
     GefData d{buf.data(), uint32_t(buf.size() * 4)};
-    int r = mGef.setParam(mHandle, &ci, &d);
-    ci.appType = 0x11134;
-    r |= mGef.setParam(mHandle, &ci, &d);
+    // Both playback app types get every change (16-bit deep buffer 0x11130, 24-bit / offload 0x11134), like
+    // libhwdap. The HAL stores it in the ACDB cache (what a stream gets when it opens) and then sends it to the
+    // open stream; with no stream of that type open, the send logs ACDB-LOADER -100 "active device/stream not
+    // found" on every commit. So app types the HAL has not reported active on this device only get the store.
+    // Until a device event arrives, both are sent live (never miss a live update).
+    const std::set<uint32_t>& live = mLiveApps[mDevice];
+    int r = 0;
+    for (uint32_t app : {0x11130u, 0x11134u}) {
+        ci.appType = app;
+        bool send = live.empty() || live.count(app) || !mGef.storeParam;
+        r |= send ? mGef.setParam(mHandle, &ci, &d) : mGef.storeParam(mHandle, &ci, &d);
+    }
     ALOGD("committed %d params (%u bytes) acdb %u: %d", n, d.size, ci.acdbId, r);
 }
 
@@ -234,6 +248,7 @@ void DapEngine::setOutputDevice(uint32_t halDevices) {
     std::lock_guard<std::mutex> l(mLock);
     uint32_t dev = deviceClass(halDevices);
     if ((dev == mDevice && mDeviceCommitted) || (dev & 0x8401) || !dev) return;
+    if (dev != mDevice) mLiveApps.erase(mDevice);  // streams on the old device are rerouted or closed
     mDevice = dev;
     mDeviceCommitted = true;
     saveState();  // the OSS DMS reports it to the decoders
@@ -251,6 +266,7 @@ void DapEngine::onDeviceConfig(uint32_t halDevices, uint32_t sampleRate, uint32_
     {
         std::lock_guard<std::mutex> l(mLock);
         uint32_t dev = deviceClass(halDevices);
+        mLiveApps[dev].insert(appType);
         if (mAcdb[dev] != acdbId && (halDevices & 0x2) && dev != 2 && mAcdb[2] == acdbId) {
             // libhwdap: speaker + other route; the speaker's ACDB id is not the other device's calibration
             ALOGD("Ignore ACDB id %u for combo device 0x%x", acdbId, halDevices);
