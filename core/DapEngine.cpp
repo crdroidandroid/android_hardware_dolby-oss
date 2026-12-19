@@ -143,9 +143,11 @@ void DapEngine::update(uint32_t dev, const ParamSet& in) {
     for (auto& [k, v] : set) {
         if (dev == kDevShared) {
             // libhwdap: a shared param that is set marks the same param modified in every device cache,
-            // so a device value that overrides it is sent again
+            // so a device value that overrides it is sent again. The OFF set is no device: it never
+            // overrides a shared value, and marking it would resend the unchanged OFF switches on every
+            // change while the effect is inactive (ACDB-LOADER -100 with no stream open).
             for (auto& [d, other] : mCache)
-                if (d != kDevShared && other.count(k)) other[k].modified = true;
+                if (d != kDevShared && d != kDevOff && other.count(k)) other[k].modified = true;
         }
         auto it = c.find(k);
         if (it == c.end()) {
