@@ -67,3 +67,18 @@ cc_binary {
     header_libs: ["libhardware_headers"],
     cflags: ["-Wall", "-Werror"],
 }
+
+// OSS libqtigef (Qualcomm generic effect framework), drop-in for the vendor blob. Devices that ship it drop
+// vendor/lib*/libqtigef.so from their proprietary files and add "libqtigef-oss" to PRODUCT_PACKAGES.
+cc_library_shared {
+    name: "libqtigef-oss",
+    stem: "libqtigef",
+    vendor: true,
+    srcs: ["gef/QtiGef.cpp"],
+    stl: "none",
+    shared_libs: [
+        "libcutils",
+        "liblog",
+    ],
+    cflags: ["-Wall", "-Werror", "-fvisibility=hidden"],
+}
