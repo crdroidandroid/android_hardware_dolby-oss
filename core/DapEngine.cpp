@@ -147,7 +147,8 @@ void DapEngine::update(uint32_t dev, const ParamSet& in) {
             // overrides a shared value, and marking it would resend the unchanged OFF switches on every
             // change while the effect is inactive (ACDB-LOADER -100 with no stream open).
             for (auto& [d, other] : mCache)
-                if (d != kDevShared && d != kDevOff && other.count(k)) other[k].modified = true;
+                if (d != kDevShared && d != kDevOff && d != kDevOffSpeaker && other.count(k))
+                    other[k].modified = true;
         }
         auto it = c.find(k);
         if (it == c.end()) {
@@ -161,7 +162,18 @@ void DapEngine::update(uint32_t dev, const ParamSet& in) {
 
 void DapEngine::refresh() {
     // Like the DMS: recompute every device's set (deviceSet() keeps per-tuning state) and the shared set.
-    for (auto& [dev, t] : mTunings) update(dev, mModel.deviceSet(mProfile, *t));
+    for (auto& [dev, t] : mTunings) {
+        ParamSet set = mModel.deviceSet(mProfile, *t);
+        if (dev == 0x2) {
+            // raphael's speaker has no other correction since the Dirac module left its COPP topology: its
+            // tuning's audio optimizer carries the speaker curve, so it stays on when Dolby is off.
+            ParamSet spk{{"aoon", {1}}};
+            auto aobs = set.find("aobs");
+            if (aobs != set.end()) spk["aobs"] = aobs->second;
+            update(kDevOffSpeaker, spk);
+        }
+        update(dev, set);
+    }
     update(kDevShared, mModel.sharedSet(mProfile));
 }
 
@@ -221,6 +233,10 @@ void DapEngine::commit(uint32_t dev, bool changedOnly) {
     auto c = mCache.find(dev);
     if (c == mCache.end()) return;
     doCommit(c->second, changedOnly);
+    if (dev == kDevOff && mDevice == 0x2) {  // after the OFF switches, so aoon ends up 1
+        auto s = mCache.find(kDevOffSpeaker);
+        if (s != mCache.end()) doCommit(s->second, changedOnly);
+    }
     if (dev == kDevShared) {
         auto d = mCache.find(mDevice);
         if (d != mCache.end()) doCommit(d->second, changedOnly);  // device values override shared ones

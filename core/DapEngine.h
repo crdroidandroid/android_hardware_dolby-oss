@@ -54,6 +54,8 @@ class DapEngine {
     static constexpr int32_t kCmdEnable = 0, kCmdSetProfileParam = 0x1000000, kCmdGetProfileParam = 0x1000005,
                              kCmdProfile = 0xA000000, kCmdReset = 0xC000000;
     static constexpr uint32_t kDevOff = 0, kDevShared = 0x40000000;
+    // Speaker additions to the OFF set: its audio optimizer stays on (see commit()).
+    static constexpr uint32_t kDevOffSpeaker = 0x20000000;
 
     // statePath: file keeping the selected profile and the user settings across restarts, like the DMS
     // database ("" = none).
