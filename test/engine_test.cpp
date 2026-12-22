@@ -266,8 +266,9 @@ int main(int argc, char** argv) {
         set(e8, {DapEngine::kCmdEnable, 1, 0});  // DS off
         assert(calls.size() == 4);          // OFF set, then the speaker AO, each to both app types
         assert(calls[0].params.size() == 23 && calls[0].params.at(0x10759) == std::vector<int32_t>{0});
-        assert(calls[2].params.size() == 2 && calls[2].params.at(0x10759) == std::vector<int32_t>{1});
+        assert(calls[2].params.size() == 3 && calls[2].params.at(0x10759) == std::vector<int32_t>{1});
         assert(calls[2].params.count(0x108ec) && calls[2].params.at(0x108ec).size() > 2);
+        assert(calls[2].params.at(0x10768).size() == 1);  // calibration boost
         calls.clear();
         e8.setOutputDevice(0x8);            // headphones: OFF set only, AO off
         assert(calls.size() == 2 && calls[0].params.at(0x10759) == std::vector<int32_t>{0});

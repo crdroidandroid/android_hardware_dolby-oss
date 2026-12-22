@@ -166,10 +166,11 @@ void DapEngine::refresh() {
         ParamSet set = mModel.deviceSet(mProfile, *t);
         if (dev == 0x2) {
             // raphael's speaker has no other correction since the Dirac module left its COPP topology: its
-            // tuning's audio optimizer carries the speaker curve, so it stays on when Dolby is off.
+            // tuning's audio optimizer carries the speaker curve, so it stays on when Dolby is off. So does the
+            // calibration boost, which makes up for Dirac's gain ahead of the DAP's peak limiter.
             ParamSet spk{{"aoon", {1}}};
-            auto aobs = set.find("aobs");
-            if (aobs != set.end()) spk["aobs"] = aobs->second;
+            for (const char* k : {"aobs", "plb"})
+                if (auto it = set.find(k); it != set.end()) spk[k] = it->second;
             update(kDevOffSpeaker, spk);
         }
         update(dev, set);
